@@ -14,6 +14,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/list.h>
@@ -2881,6 +2882,23 @@ static int dwc3_gadget_soft_connect(struct dwc3 *dwc)
 	return dwc3_gadget_run_stop(dwc, true);
 }
 
+/*
+ * While a host has the gadget connected, keep the system out of suspend, as
+ * Qualcomm's dwc3-msm does: suspending drops the link (adb, MTP transfers,
+ * USB tethering) and the host sees the device leave and come back on every
+ * wake-up. A charger never gets this far, a host that suspends the bus (U3)
+ * lets the system sleep again.
+ */
+static void dwc3_gadget_stay_awake(struct dwc3 *dwc, bool awake)
+{
+	if (!dwc->gadget_ws)
+		return;
+	if (awake)
+		__pm_stay_awake(dwc->gadget_ws);
+	else
+		__pm_relax(dwc->gadget_ws);
+}
+
 static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 {
 	struct dwc3		*dwc = gadget_to_dwc(g);
@@ -2889,6 +2907,8 @@ static int dwc3_gadget_pullup(struct usb_gadget *g, int is_on)
 	is_on = !!is_on;
 
 	dwc->softconnect = is_on;
+	if (!is_on)
+		dwc3_gadget_stay_awake(dwc, false);
 
 	/*
 	 * Avoid issuing a runtime resume if the device is already in the
@@ -4301,6 +4321,7 @@ static void dwc3_gadget_disconnect_interrupt(struct dwc3 *dwc)
 	usb_gadget_set_state(dwc->gadget, USB_STATE_NOTATTACHED);
 
 	dwc3_ep0_reset_state(dwc);
+	dwc3_gadget_stay_awake(dwc, false);
 
 	/*
 	 * Request PM idle to address condition where usage count is
@@ -4399,6 +4420,8 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 	u32			reg;
 	u8			lanes = 1;
 	u8			speed;
+
+	dwc3_gadget_stay_awake(dwc, true);
 
 	if (!dwc->softconnect)
 		return;
@@ -4541,6 +4564,7 @@ static void dwc3_gadget_conndone_interrupt(struct dwc3 *dwc)
 static void dwc3_gadget_wakeup_interrupt(struct dwc3 *dwc, unsigned int evtinfo)
 {
 	dwc->suspended = false;
+	dwc3_gadget_stay_awake(dwc, true);
 
 	/*
 	 * TODO take core out of low power mode when that's
@@ -4683,6 +4707,7 @@ static void dwc3_gadget_suspend_interrupt(struct dwc3 *dwc,
 	if (!dwc->suspended && next == DWC3_LINK_STATE_U3) {
 		dwc->suspended = true;
 		dwc3_suspend_gadget(dwc);
+		dwc3_gadget_stay_awake(dwc, false);
 	}
 
 	dwc->link_state = next;
@@ -5082,6 +5107,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	if (dwc->sys_wakeup)
 		device_wakeup_disable(dwc->sysdev);
 
+	dwc->gadget_ws = wakeup_source_register(dwc->dev, "dwc3-gadget");
+
 	return 0;
 
 err5:
@@ -5113,6 +5140,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 		return;
 
 	cancel_work_sync(&dwc->err_recovery_work);
+	wakeup_source_unregister(dwc->gadget_ws);
+	dwc->gadget_ws = NULL;
 	mutex_destroy(&dwc->connect_mutex);
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
