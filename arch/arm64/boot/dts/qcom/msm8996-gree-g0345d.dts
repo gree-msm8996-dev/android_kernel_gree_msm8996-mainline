@@ -12,6 +12,7 @@
 #include "msm8996.dtsi"
 #include "pmi8994.dtsi"
 #include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/spmi/spmi.h>
@@ -25,6 +26,28 @@
 	qcom,msm-id = <0xf6 0x30001>;
 	qcom,board-id = <0x08 0x00>;
 	qcom,pmic-id = <0x20009 0x10013 0x00 0x00>;
+
+	/* Volume Up and Gree key on PM8994 GPIO2/GPIO4 (stock MTP DTS). */
+	gpio-keys {
+		compatible = "gpio-keys";
+		label = "gpio-keys";
+
+		key-volume-up {
+			label = "Volume Up";
+			gpios = <&pm8994_gpios 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEUP>;
+			wakeup-source;
+			debounce-interval = <15>;
+		};
+
+		key-gree {
+			label = "Gree Key";
+			gpios = <&pm8994_gpios 4 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_F1>;
+			wakeup-source;
+			debounce-interval = <15>;
+		};
+	};
 
 	battery: battery {
 		compatible = "simple-battery";
@@ -200,8 +223,37 @@
 				compatible = "qcom,pm8916-wdt";
 				timeout-sec = <30>;
 			};
+
+			/* Power key (PON kpdpwr). */
+			pwrkey {
+				compatible = "qcom,pm8941-pwrkey";
+				interrupts = <0x0 0x8 0x0 IRQ_TYPE_EDGE_BOTH>;
+				debounce = <15625>;
+				bias-pull-up;
+				linux,code = <KEY_POWER>;
+				wakeup-source;
+			};
+
+			/* Volume Down (PON RESIN, stock pon_2). */
+			pm8994_resin: resin {
+				compatible = "qcom,pm8941-resin";
+				interrupts = <0x0 0x8 0x1 IRQ_TYPE_EDGE_BOTH>;
+				debounce = <15625>;
+				bias-pull-up;
+				linux,code = <KEY_VOLUMEDOWN>;
+				wakeup-source;
+			};
 		};
 
+		pm8994_gpios: gpio@c000 {
+			compatible = "qcom,pm8994-gpio", "qcom,spmi-gpio";
+			reg = <0xc000>;
+			gpio-controller;
+			gpio-ranges = <&pm8994_gpios 0 0 22>;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
 	};
 };
 
