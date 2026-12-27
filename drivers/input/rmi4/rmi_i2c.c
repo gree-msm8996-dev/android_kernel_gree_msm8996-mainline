@@ -39,6 +39,7 @@ struct rmi_i2c_xport {
 	size_t tx_buf_size;
 
 	struct regulator_bulk_data supplies[2];
+	bool skip_regulators;
 	u32 startup_delay;
 };
 
@@ -230,7 +231,9 @@ static int rmi_i2c_probe(struct i2c_client *client)
 
 	rmi_i2c->supplies[0].supply = "vdd";
 	rmi_i2c->supplies[1].supply = "vio";
-	if (!of_property_read_bool(client->dev.of_node, "syna,skip-regulators")) {
+	rmi_i2c->skip_regulators = of_property_read_bool(client->dev.of_node,
+							 "syna,skip-regulators");
+	if (!rmi_i2c->skip_regulators) {
 		error = devm_regulator_bulk_get(&client->dev,
 						 ARRAY_SIZE(rmi_i2c->supplies),
 						 rmi_i2c->supplies);
@@ -311,8 +314,9 @@ static int rmi_i2c_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
+	if (!rmi_i2c->skip_regulators)
+		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+				       rmi_i2c->supplies);
 
 	return ret;
 }
@@ -323,10 +327,12 @@ static int rmi_i2c_resume(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				    rmi_i2c->supplies);
-	if (ret)
-		return ret;
+	if (!rmi_i2c->skip_regulators) {
+		ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+					    rmi_i2c->supplies);
+		if (ret)
+			return ret;
+	}
 
 	msleep(rmi_i2c->startup_delay);
 
@@ -347,8 +353,9 @@ static int rmi_i2c_runtime_suspend(struct device *dev)
 	if (ret)
 		dev_warn(dev, "Failed to resume device: %d\n", ret);
 
-	regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
-			       rmi_i2c->supplies);
+	if (!rmi_i2c->skip_regulators)
+		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
+				       rmi_i2c->supplies);
 
 	return 0;
 }
@@ -359,10 +366,12 @@ static int rmi_i2c_runtime_resume(struct device *dev)
 	struct rmi_i2c_xport *rmi_i2c = i2c_get_clientdata(client);
 	int ret;
 
-	ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
-				    rmi_i2c->supplies);
-	if (ret)
-		return ret;
+	if (!rmi_i2c->skip_regulators) {
+		ret = regulator_bulk_enable(ARRAY_SIZE(rmi_i2c->supplies),
+					    rmi_i2c->supplies);
+		if (ret)
+			return ret;
+	}
 
 	msleep(rmi_i2c->startup_delay);
 
