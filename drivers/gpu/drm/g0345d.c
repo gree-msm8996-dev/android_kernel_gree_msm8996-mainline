@@ -486,7 +486,16 @@ static int checked_commit(struct drm_device *dev,struct drm_atomic_commit *state
  struct drm_gem_dma_object *obj;
  char *page;
  int ret=-EAGAIN;
- if(!c || (!c->active && (nonblock || c->event)))return -EOPNOTSUPP;
+ if(!c)return -EOPNOTSUPP;
+ if(!c->active){
+  struct drm_crtc_state *old=drm_atomic_get_old_crtc_state(state,&h->pipe.crtc);
+  if(nonblock || !old || !old->active)return -EOPNOTSUPP;
+  /* Android HWC turns the panel off with a blocking DPMS commit that keeps
+   * the connector attached and carries PAGE_FLIP_EVENT. Allow it so hide()
+   * can stop scanout and switch the DCS backlight off, and let commit_tail()
+   * signal the event after the disable completes. */
+  return drm_atomic_helper_commit(dev,state,false);
+ }
  /* The first Android HWC modeset and an eventful DPMS wake are blocking
   * commits with PAGE_FLIP_EVENT on a previously disabled CRTC. Allow them
   * only when the KMS state has no old scanout and the handoff is idle.
@@ -510,18 +519,15 @@ static int checked_commit(struct drm_device *dev,struct drm_atomic_commit *state
  if(!drm_atomic_crtc_needs_modeset(c)){
   struct drm_plane_state *prior=drm_atomic_get_old_plane_state(state,&h->pipe.plane);
   if(!prior || !prior->fb || !prior->crtc || !atomic_read(&h->attempted) || h->stopped)return -EINVAL;
-  /* libdrm page flips without PAGE_FLIP_EVENT (used by TWRP) are eventless.
-   * HWC may also present the same client target buffer again while its
-   * contents were updated in place; accept that as a no-op commit. */
-  if(!nonblock)return -EINVAL;
-  /* Simple KMS uses drm_gem_plane_helper_prepare_fb(). The atomic
-   * worker waits on IN_FENCE_FD (or the GEM implicit writer) and on
-   * earlier commits before calling flip(). A pending write is a normal
-   * non-blocking hand-off. Never switch scanout here in ioctl context. */
+  /* HWC may issue a blocking commit (e.g. the first PresentDisplay after
+   * DPMS wake forces args.active=true in DrmAtomicStateManager) as well as
+   * the usual nonblocking page flips. Both are valid scanout updates: let
+   * the helper wait for fences and run commit_tail synchronously for
+   * blocking commits, or queue it for nonblocking commits. */
   if(p->fence)h->explicit_fences++;
   if(!dma_resv_test_signaled(obj->base.resv,DMA_RESV_USAGE_WRITE))
    h->queued_writes++;
-  return drm_atomic_helper_commit(dev,state,true);
+  return drm_atomic_helper_commit(dev,state,nonblock);
  }
  if(atomic_read(&h->attempted))return -EBUSY;
  if(dma_resv_wait_timeout(obj->base.resv,DMA_RESV_USAGE_WRITE,false,
