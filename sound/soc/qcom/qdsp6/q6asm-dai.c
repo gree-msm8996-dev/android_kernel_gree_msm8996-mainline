@@ -80,6 +80,7 @@ struct q6asm_dai_data {
 	struct snd_soc_dai_driver *dais;
 	int num_dais;
 	long long int sid;
+	int playback_volume; /* percent, 0..100 */
 };
 
 static const struct snd_pcm_hardware q6asm_dai_hardware_capture = {
@@ -312,15 +313,71 @@ open_err:
 	return ret;
 }
 
+static int q6asm_dai_vol_get(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = READ_ONCE(pdata->playback_volume);
+	return 0;
+}
+
+static int q6asm_dai_vol_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
+	int volume = clamp_t(int, ucontrol->value.integer.value[0], 0, 100);
+
+	if (volume == READ_ONCE(pdata->playback_volume))
+		return 0;
+	WRITE_ONCE(pdata->playback_volume, volume);
+	return 1;
+}
+
+static const struct snd_kcontrol_new q6asm_dai_controls[] = {
+	SOC_SINGLE_EXT("PCM Playback Volume", SND_SOC_NOPM, 0, 100, 0,
+		       q6asm_dai_vol_get, q6asm_dai_vol_put),
+};
+
+/*
+ * The Android AIDL audio HAL expects a "PCM Playback Volume" mixer control
+ * and sends all output volume changes through it (setHwVolume); it does not
+ * scale samples in userspace.  Apply the requested attenuation to each period
+ * right before handing it to the ADSP, so media volume actually changes.
+ */
+static void q6asm_dai_apply_volume(struct snd_pcm_runtime *runtime,
+				   struct q6asm_dai_rtd *prtd, int volume)
+{
+	unsigned int offset_frames;
+	unsigned int nsamples;
+	int16_t *samples;
+	unsigned int i;
+
+	if (prtd->bits_per_sample != 16 || volume >= 100)
+		return;
+
+	offset_frames = prtd->queue_ptr % runtime->buffer_size;
+	samples = (int16_t *)(runtime->dma_area + frames_to_bytes(runtime, offset_frames));
+	nsamples = frames_to_bytes(runtime, runtime->period_size) / sizeof(int16_t);
+	for (i = 0; i < nsamples; i++)
+		samples[i] = (int32_t)samples[i] * volume / 100;
+	dma_wmb();
+}
+
 static int q6asm_dai_ack(struct snd_soc_component *component, struct snd_pcm_substream *substream)
 {
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
+	struct q6asm_dai_data *pdata = snd_soc_component_get_drvdata(component);
 	int i, ret = 0, avail_periods;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK && prtd->state == Q6ASM_STREAM_RUNNING) {
 		avail_periods = (runtime->control->appl_ptr - prtd->queue_ptr)/runtime->period_size;
 		for (i = 0; i < avail_periods; i++) {
+			q6asm_dai_apply_volume(runtime, prtd,
+					       READ_ONCE(pdata->playback_volume));
 			ret = q6asm_write_async(prtd->audio_client, prtd->stream_id,
 					   prtd->pcm_count, 0, 0, 0);
 
@@ -346,6 +403,18 @@ static int q6asm_dai_trigger(struct snd_soc_component *component,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
+		/*
+		 * The Android AIDL audio HAL transfers one full ALSA buffer and
+		 * then sleeps for exactly its play duration.  With the default
+		 * stop_threshold equal to the buffer size, ALSA declares XRUN every
+		 * time the buffer drains to appl_ptr, forcing pcm_prepare() ->
+		 * close/reopen of the ADSP stream (~15 ms gap) on every cycle.
+		 * Keep the stream RUNNING across a momentarily empty ring: all
+		 * queued periods have already completed at that point, and the
+		 * next write simply queues new periods on the live ADSP stream.
+		 */
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+			runtime->stop_threshold = runtime->boundary;
 		ret = q6asm_run_nowait(prtd->audio_client, prtd->stream_id,
 				       0, 0, 0);
 		break;
@@ -426,14 +495,23 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 		}
 	}
 
+	/*
+	 * Keep the user-requested period/buffer sizes (e.g. the Android AIDL
+	 * HAL asks for 1024-frame periods in a 4096-frame buffer) instead of
+	 * rounding them to the 10 ms frame step.  q6asm_dai_ack() submits whole
+	 * periods based on appl_ptr, so changing only the period size while the
+	 * HAL still writes its own buffer size leaves partial periods queued
+	 * and makes the DSP stop mid-buffer, causing repeated underruns.
+	 * The ADSP accepts any 32-byte aligned period, as the legacy driver did.
+	 */
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_PERIOD_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_PERIOD_BYTES, 32);
 	if (ret < 0) {
 		dev_err(dev, "constraint for period bytes step ret = %d\n",
 								ret);
 	}
 	ret = snd_pcm_hw_constraint_step(runtime, 0,
-		SNDRV_PCM_HW_PARAM_BUFFER_SIZE, 480);
+		SNDRV_PCM_HW_PARAM_BUFFER_BYTES, 32);
 	if (ret < 0) {
 		dev_err(dev, "constraint for buffer bytes step ret = %d\n",
 								ret);
@@ -1235,6 +1313,8 @@ static const struct snd_soc_component_driver q6asm_fe_dai_component = {
 	.compress_ops		= &q6asm_dai_compress_ops,
 	.dapm_widgets		= q6asm_dapm_widgets,
 	.num_dapm_widgets	= ARRAY_SIZE(q6asm_dapm_widgets),
+	.controls		= q6asm_dai_controls,
+	.num_controls		= ARRAY_SIZE(q6asm_dai_controls),
 	.legacy_dai_naming	= 1,
 };
 
@@ -1319,6 +1399,7 @@ static int q6asm_dai_probe(struct platform_device *pdev)
 	else
 		pdata->sid = args.args[0] & SID_MASK_DEFAULT;
 
+	pdata->playback_volume = 100;
 	dev_set_drvdata(dev, pdata);
 
 	rc = of_q6asm_parse_dai_data(dev, pdata);
