@@ -430,7 +430,28 @@
 			regulator-min-microvolt = <925000>;
 			regulator-max-microvolt = <925000>;
 		};
+
+		/*
+		 * SLPI px / sensor pad supply, stock vdd_px-supply = pm8994_lvs2.
+		 * Stock keeps it on so the SSC can power up before Linux.
+		 */
+		vreg_lvs2a_1p8: lvs2 {
+			regulator-name = "vreg_lvs2a_1p8";
+			/* LVS2 is an RPM load switch (fixed 1.8 V from S4). */
+			regulator-always-on;
+		};
 	};
+};
+
+/*
+ * Sensor core (SLPI).  The accelerometer/gyro/mag and RPR0521 ambient light
+ * sensor sit on SSC-private buses; qcom_sns_reg serves sns.reg and qcom_smgr
+ * exposes SMGR sensors as IIO devices.
+ */
+&slpi_pil {
+	firmware-name = "qcom/msm8996/gree/g0345d/slpi.mdt";
+	px-supply = <&vreg_lvs2a_1p8>;
+	status = "okay";
 };
 
 &hsusb_phy1 {

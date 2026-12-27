@@ -22635,6 +22635,19 @@ QUALCOMM TRUST ZONE MEMORY ALLOCATOR
 M:	Bartosz Golaszewski <brgl@kernel.org>
 L:	linux-arm-msm@vger.kernel.org
 S:	Maintained
+QUALCOMM SENSOR MANAGER IIO DRIVER
+M:	Yassine Oudjana <y.oudjana@protonmail.com>
+L:	linux-iio@vger.kernel.org
+L:	linux-arm-msm@vger.kernel.org
+S:	Maintained
+F:	drivers/iio/common/qcom_smgr/Kconfig
+F:	drivers/iio/common/qcom_smgr/Makefile
+F:	drivers/iio/common/qcom_smgr/qcom_smgr.c
+F:	drivers/iio/common/qcom_smgr/qmi/Makefile
+F:	drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.c
+F:	drivers/iio/common/qcom_smgr/qmi/qmi_sns_smgr.h
+F:	include/linux/iio/common/qcom_smgr.h
+
 F:	drivers/firmware/qcom/qcom_tzmem.c
 F:	drivers/firmware/qcom/qcom_tzmem.h
 F:	include/linux/firmware/qcom/qcom_tzmem.h
