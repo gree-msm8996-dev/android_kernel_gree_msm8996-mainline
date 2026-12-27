@@ -985,6 +985,24 @@ static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 				ERR_PTR(ret));
 			return IRQ_NONE;
 		}
+	} else if (usb_present && usb_type == POWER_SUPPLY_USB_TYPE_SDP) {
+		/*
+		 * The PMIC starts in limited-current SDP mode (100 mA), which
+		 * cannot cover the phone's system load while connected to a PC
+		 * USB port and leaves the battery discharging. USB 2.0 SDP
+		 * allows 500 mA after enumeration, so select full-current SDP
+		 * mode and enable the USB charge path.
+		 */
+		ret = smbchg_usb_set_ilim(chip, 500000);
+		if (ret < 0) {
+			dev_err(chip->dev,
+				"Failed to set SDP input current limit: %pe\n",
+				ERR_PTR(ret));
+			return IRQ_NONE;
+		}
+
+		dev_info(chip->dev,
+			 "USB SDP input current limit set to %duA\n", ret);
 	}
 
 	smbchg_extcon_update(chip);
