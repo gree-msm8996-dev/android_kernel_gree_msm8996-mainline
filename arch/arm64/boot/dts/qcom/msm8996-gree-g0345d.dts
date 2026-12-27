@@ -15,6 +15,7 @@
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/spmi/spmi.h>
 
 / {
@@ -49,6 +50,18 @@
 		};
 	};
 
+
+	/*
+	 * The debug console (ttyMSM0) in this DT belongs to BLSP2 UART2 on
+	 * the stock firmware.  Do not register BLSP1 UART2 as port 0: it is
+	 * the QCA6174 Bluetooth UART, and attaching the kernel console to it
+	 * interleaves printk output with HCI traffic and stalls both sides.
+	 * Keep it on line 1 so console=ttyMSM0 stays inactive.
+	 */
+	aliases {
+		serial1 = &blsp1_uart2;
+	};
+
 	battery: battery {
 		compatible = "simple-battery";
 		voltage-max-design-microvolt = <4400000>;
@@ -56,6 +69,59 @@
 		constant-charge-current-max-microamp = <2800000>;
 		charge-term-current-microamp = <150000>;
 		charge-full-design-microamp-hours = <3230000>;
+	};
+
+	vph_pwr: vph-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vph_pwr";
+		regulator-min-microvolt = <3800000>;
+		regulator-max-microvolt = <3800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	rome_sleep_clk: rome-sleep-clk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <32768>;
+		clock-output-names = "rome_sleep_clk";
+	};
+
+	/*
+	 * QCA6174 combo power sequencing.  Keep the 3.3 V rail off both
+	 * at probe time and across a PCIe power cycle so BT_EN (PM8994
+	 * GPIO19) is low while the 3.3 V rail ramps; otherwise Rome comes
+	 * up with its PCIe core uninitialised.  WLAN_EN (GPIO8) pulls the
+	 * 3.3 V rail up through the parent supply when pcie0 is enabled.
+	 */
+	vreg_rome_3p3: regulator-rome-3p3 {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_rome_3p3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		startup-delay-us = <4000>;
+		off-on-delay-us = <1000000>;
+		vin-supply = <&vph_pwr>;
+
+		gpio = <&pm8994_gpios 9 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rome_enable_default>, <&bt_en_default>,
+			    <&rome_sleep_clk_default>;
+	};
+
+	vreg_wlan_en: regulator-wlan-en {
+		compatible = "regulator-fixed";
+		regulator-name = "vreg_wlan_en";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		startup-delay-us = <70000>;
+		vin-supply = <&vreg_rome_3p3>;
+
+		gpio = <&pm8994_gpios 8 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		pinctrl-names = "default";
+		pinctrl-0 = <&wlan_en_default>;
 	};
 
 	memory@80000000 {
@@ -302,6 +368,15 @@
 			bias-disable;
 		};
 	};
+
+	/* Stock cnss keeps the QCA6174 bootstrap pin (TLMM 46) high. */
+	cnss_bootstrap_default: cnss-bootstrap-state {
+		pins = "gpio46";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+		output-high;
+	};
 };
 
 &ufshc {
@@ -374,6 +449,104 @@
 
 &adreno_smmu {
 	status = "okay";
+};
+
+/* QCA6174 control lines on PM8994 GPIO 8/9/18/19. */
+&pm8994_gpios {
+	wlan_en_default: wlan-en-state {
+		pins = "gpio8";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <PM8994_GPIO_S4>;
+		bias-disable;
+	};
+
+	rome_enable_default: rome-enable-state {
+		pins = "gpio9";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <PM8994_GPIO_S4>;
+		bias-disable;
+	};
+
+	rome_sleep_clk_default: rome-sleep-clk-state {
+		pins = "gpio18";
+		function = PMIC_GPIO_FUNC_FUNC2;
+		bias-disable;
+		power-source = <PM8994_GPIO_S4>;
+	};
+
+	bt_en_default: bt-en-state {
+		pins = "gpio19";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+		power-source = <PM8994_GPIO_S4>;
+		bias-pull-down;
+	};
+};
+
+/*
+ * QCA6174 Wi-Fi on PCIe0.  The 3.3 V rail is kept off outside runtime
+ * PM via the vreg_wlan_en enable chain, and the controller core reset
+ * is pulsed on every setup (see the accompanying pcie-qcom change).
+ */
+&pcie0 {
+	vddpe-3v3-supply = <&vreg_wlan_en>;
+	vdda-supply = <&vreg_l28a_0p925>;
+
+	perst-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&pcie0_state_on>, <&cnss_bootstrap_default>;
+
+	resets = <&gcc GCC_PCIE_0_BCR>;
+	reset-names = "core";
+
+	status = "okay";
+
+	/*
+	 * Match the QCA6174 endpoint so ath10k's device_get_mac_address()
+	 * picks the factory MAC from /persist/wlan_mac.bin instead of the
+	 * chip OTP default.
+	 */
+	pcie@0 {
+		device_type = "pci";
+		compatible = "pciclass,0604";
+		reg = <0x00000000 0x00000000 0 0 0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+
+		wifi@0 {
+			reg = <0x00010000 0x00000000 0 0 0>;
+			local-mac-address = [ f4 91 1e b6 b2 f4 ];
+		};
+	};
+};
+
+&pcie_phy {
+	vdda-phy-supply = <&vreg_l28a_0p925>;
+	vdda-pll-supply = <&vreg_l12a_1p8>;
+
+	status = "okay";
+};
+
+/* QCA6174 Bluetooth on BLSP1 UART2, BT_EN on PM8994 GPIO19. */
+&blsp1_uart2 {
+	label = "BT-UART";
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth {
+		compatible = "qcom,qca6174-bt";
+		enable-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
+		vddpa-supply = <&vreg_rome_3p3>;
+		clocks = <&rome_sleep_clk>;
+		local-bd-address = [f4 b2 b6 1e 91 f4];
+	};
 };
 
 &usb3 {

@@ -413,6 +413,19 @@ static int qca_tlv_check_data(struct hci_dev *hdev,
 
 				memcpy(&config->bdaddr, tlv_nvm->data, sizeof(bdaddr_t));
 
+				/*
+				 * ROME: put a known public address into the
+				 * configuration, as Qualcomm's own init does,
+				 * instead of changing it with a command after
+				 * the download.  The controller is busy for a
+				 * while after that command and can drop the
+				 * next one.
+				 */
+				if (soc_type == QCA_ROME &&
+				    bacmp(&hdev->public_addr, BDADDR_ANY))
+					memcpy(tlv_nvm->data, &hdev->public_addr,
+					       sizeof(bdaddr_t));
+
 				break;
 
 			case EDL_TAG_ID_HCI:

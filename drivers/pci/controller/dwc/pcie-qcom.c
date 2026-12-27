@@ -215,6 +215,7 @@ struct qcom_pcie_resources_2_3_2 {
 	struct clk_bulk_data *clks;
 	int num_clks;
 	struct regulator_bulk_data supplies[QCOM_PCIE_2_3_2_MAX_SUPPLY];
+	struct reset_control *rst;
 };
 
 #define QCOM_PCIE_2_3_3_MAX_RESETS		7
@@ -776,6 +777,10 @@ static int qcom_pcie_get_resources_2_3_2(struct qcom_pcie *pcie)
 		return res->num_clks;
 	}
 
+	res->rst = devm_reset_control_get_optional_exclusive(dev, "core");
+	if (IS_ERR(res->rst))
+		return dev_err_probe(dev, PTR_ERR(res->rst), "Failed to get core reset\n");
+
 	return 0;
 }
 
@@ -799,6 +804,25 @@ static int qcom_pcie_init_2_3_2(struct qcom_pcie *pcie)
 	struct dw_pcie *pci = pcie->pci;
 	struct device *dev = pci->dev;
 	int ret;
+
+	/*
+	 * Nothing else resets the MSM8996 controller: its GCC GDSC stays on
+	 * across system suspend.  Pulse the optional block reset on every
+	 * setup so the link trains again after the QCA6174 endpoint was
+	 * powered off and brought back.
+	 */
+	ret = reset_control_assert(res->rst);
+	if (ret) {
+		dev_err(dev, "cannot assert core reset\n");
+		return ret;
+	}
+	usleep_range(1000, 1500);
+	ret = reset_control_deassert(res->rst);
+	if (ret) {
+		dev_err(dev, "cannot deassert core reset\n");
+		return ret;
+	}
+	usleep_range(1000, 1500);
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(res->supplies), res->supplies);
 	if (ret < 0) {

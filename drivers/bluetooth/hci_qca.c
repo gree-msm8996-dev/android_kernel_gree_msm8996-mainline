@@ -224,6 +224,8 @@ struct qca_serdev {
 	struct gpio_desc *bt_en;
 	struct gpio_desc *sw_ctrl;
 	struct clk	 *susclk;
+	struct regulator *vddpa;
+	bool vddpa_on;
 	enum qca_btsoc_type btsoc_type;
 	struct qca_power *bt_power;
 	u32 init_speed;
@@ -1875,6 +1877,12 @@ static int qca_power_on(struct hci_dev *hdev)
 
 	default:
 		qcadev = serdev_device_get_drvdata(hu->serdev);
+		if (qcadev->vddpa && !qcadev->vddpa_on) {
+			ret = regulator_enable(qcadev->vddpa);
+			if (ret)
+				return ret;
+			qcadev->vddpa_on = true;
+		}
 		if (qcadev->bt_en) {
 			gpiod_set_value_cansleep(qcadev->bt_en, 1);
 			/* Controller needs time to bootup. */
@@ -1912,6 +1920,39 @@ static int qca_configure_hfp_offload(struct hci_dev *hdev)
 	 */
 	hdev->get_codec_config_data = NULL;
 	return 0;
+}
+
+/*
+ * btqca puts the public address into ROME's NVM configuration during the
+ * download, so the controller normally has it already.  Change it with a
+ * command only if it doesn't: ROME answers that command before it is done
+ * with it and drops a command that follows right away, such as the reset
+ * the HCI init sends next.
+ */
+static int qca_set_bdaddr_rome_nvm(struct hci_dev *hdev,
+				   const bdaddr_t *bdaddr)
+{
+	struct hci_rp_read_bd_addr *rp;
+	struct sk_buff *skb;
+	int err;
+
+	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL,
+			     HCI_INIT_TIMEOUT);
+	if (!IS_ERR(skb)) {
+		rp = (struct hci_rp_read_bd_addr *)skb->data;
+		if (skb->len == sizeof(*rp) && !rp->status &&
+		    !bacmp(&rp->bdaddr, bdaddr)) {
+			kfree_skb(skb);
+			return 0;
+		}
+		kfree_skb(skb);
+	}
+
+	err = qca_set_bdaddr_rome(hdev, bdaddr);
+	if (!err)
+		msleep(50);
+
+	return err;
 }
 
 static int qca_setup(struct hci_uart *hu)
@@ -2081,7 +2122,7 @@ out:
 
 	/* Setup bdaddr */
 	if (soc_type == QCA_ROME)
-		hu->hdev->set_bdaddr = qca_set_bdaddr_rome;
+		hu->hdev->set_bdaddr = qca_set_bdaddr_rome_nvm;
 	else
 		hu->hdev->set_bdaddr = qca_set_bdaddr;
 
@@ -2241,6 +2282,16 @@ static void qca_power_off(struct hci_uart *hu)
 	spin_lock_irqsave(&qca->hci_ibs_lock, flags);
 	set_bit(QCA_IBS_DISABLED, &qca->flags);
 	qca_flush(hu);
+
+	/*
+	 * A controller that is powered on again starts with both sides
+	 * asleep, as on the first open: a stale awake state would send it
+	 * commands without waking it first.
+	 */
+	timer_delete(&qca->wake_retrans_timer);
+	timer_delete(&qca->tx_idle_timer);
+	qca->tx_ibs_state = HCI_IBS_TX_ASLEEP;
+	qca->rx_ibs_state = HCI_IBS_RX_ASLEEP;
 	spin_unlock_irqrestore(&qca->hci_ibs_lock, flags);
 
 	/* Non-serdev device usually is powered by external power
@@ -2297,6 +2348,10 @@ static void qca_power_off(struct hci_uart *hu)
 
 	default:
 		gpiod_set_value_cansleep(qcadev->bt_en, 0);
+		if (qcadev->vddpa_on) {
+			regulator_disable(qcadev->vddpa);
+			qcadev->vddpa_on = false;
+		}
 	}
 
 	set_bit(QCA_BT_OFF, &qca->flags);
@@ -2542,6 +2597,22 @@ static int qca_serdev_probe(struct serdev_device *serdev)
 
 		if (!qcadev->bt_en)
 			power_ctrl_enabled = false;
+
+		/*
+		 * A supply the controller shares with another function, such as
+		 * the 3.3 V rail of a Wi-Fi/Bluetooth combo chip that the PCIe
+		 * host also switches.  Holding it keeps Bluetooth powered while
+		 * the other function is off, e.g. the PCIe link in system
+		 * suspend.
+		 */
+		qcadev->vddpa = devm_regulator_get_optional(&serdev->dev, "vddpa");
+		if (IS_ERR(qcadev->vddpa)) {
+			if (PTR_ERR(qcadev->vddpa) != -ENODEV)
+				return dev_err_probe(&serdev->dev,
+						     PTR_ERR(qcadev->vddpa),
+						     "failed to get vddpa supply\n");
+			qcadev->vddpa = NULL;
+		}
 
 		qcadev->susclk = devm_clk_get_optional_enabled_with_rate(
 					&serdev->dev, NULL, SUSCLK_RATE_32KHZ);
