@@ -324,6 +324,20 @@ found:
 		iio_data.values[0] = cpu_to_le32(temp);
 	}
 
+	/*
+	 * The ambient light channel (PA22A on G0345D) is reported in the same
+	 * 16.16 fixed-point lux format: the sensor range 30000 lux is encoded
+	 * as 30000 << 16 and a reading of 28 lux as 28 << 16. Convert it to
+	 * plain lux so in_intensity_both reports actual lux with scale 1.
+	 * (Some light-only sensors such as CM3323 report plain lux already;
+	 * the IIO scale stays 1 for all intensity channels.)
+	 */
+	if (iio_dev->channels[0].type == IIO_INTENSITY) {
+		temp = le32_to_cpu(iio_data.values[0]);
+		temp >>= SMGR_VALUE_DECIMAL_OFFSET;
+		iio_data.values[0] = cpu_to_le32(temp);
+	}
+
 	iio_push_to_buffers(iio_dev, &iio_data);
 }
 
@@ -392,10 +406,9 @@ static int qcom_smgr_iio_read_raw(struct iio_dev *iio_dev,
 		return IIO_VAL_INT;
 	case IIO_CHAN_INFO_SCALE:
 		/*
-		 * Ambient light comes as plain lux, not in the 16.16 fixed
-		 * point of the other sensors (CM3323 on the Galaxy Tab S3:
-		 * about 20 indoors, up to ~31000 under a phone torch, 0 when
-		 * covered).
+		 * The ambient light report is shifted from 16.16 fixed point
+		 * to plain lux in qcom_smgr_buffering_report_handler(), so its
+		 * scale is 1 like other plain-lux ambient light sensors.
 		 */
 		if (chan->type == IIO_INTENSITY) {
 			*val = 1;
