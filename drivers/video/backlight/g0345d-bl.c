@@ -26,6 +26,8 @@
 #define VIDEO BIT(16)
 #define CMD BIT(0)
 #define MAX_LEVEL 234
+/* FT8716 jumps to full brightness below DBV 5; 0 still turns it off. */
+#define MIN_DBV 5
 
 struct handoff {
 	void __iomem *base;
@@ -52,12 +54,21 @@ static int set_level(struct backlight_device *bd)
 	struct handoff *h = bl_get_data(bd);
 	void __iomem *b = h->base;
 	int level = backlight_get_brightness(bd), rc;
-	u32 ctrl, dma, trigger, len, masks, val, tpg;
+	u32 ctrl, dma, trigger, len, masks, val, tpg, dbv;
 
 	if (h->fault || !active(b))
 		return -EIO;
 	if (level < 0 || level > MAX_LEVEL)
 		return -EINVAL;
+	/*
+	 * Some DCS panels (G0345D FT8716) jump back to full brightness when
+	 * DBV is driven below their minimum usable value (observed with DBV
+	 * 1 and 2). Keep level 0 as backlight off; clamp everything else to
+	 * DBV 5, as in the legacy mdss driver (qcom,mdss-dsi-bl-dcs-dbv-min).
+	 */
+	dbv = level;
+	if (dbv && dbv < MIN_DBV)
+		dbv = MIN_DBV;
 	tpg = readl(b + TPG);
 	ctrl = readl(b + CTRL);
 	dma = readl(b + DMA_CTL);
@@ -76,7 +87,7 @@ static int set_level(struct backlight_device *bd)
 	writel(masks | CMD | BIT(1), b + INTR);
 	writel((3 << 16) | BIT(2) | BIT(1), b + TPG);
 	/* VC0, DCS short write with one parameter, last packet. */
-	writel(0x80150051 | (level << 8), b + FIFO);
+	writel(0x80150051 | (dbv << 8), b + FIFO);
 	writel(0, b + FIFO);
 	writel(4, b + LEN);
 	writel(1, b + SEND);
@@ -98,8 +109,8 @@ end:
 		h->fault = true;
 	else
 		h->last = level;
-	dev_info(&bd->dev, "L063 level=%d rc=%d irq=%08x stat=%08x\n",
-		 level, rc, val, readl(b + STAT));
+	dev_info(&bd->dev, "L063 level=%d dbv=%u rc=%d irq=%08x stat=%08x\n",
+		 level, dbv, rc, val, readl(b + STAT));
 	return rc;
 }
 
