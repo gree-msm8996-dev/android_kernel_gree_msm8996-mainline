@@ -28,6 +28,9 @@ properties:
   rcv-gpios:
     description: optional GPIO to be asserted when receiver mode is enabled.
 
+  reset-gpios:
+    description: optional active-high reset GPIO pulsed during probe.
+
   sound-name-prefix: true
 
   vddd-supply:

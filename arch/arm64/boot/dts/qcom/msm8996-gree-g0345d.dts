@@ -17,6 +17,9 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
+#include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,wcd9335.h>
 
 / {
 	model = "Gree G0345D";
@@ -85,6 +88,17 @@
 		#clock-cells = <0>;
 		clock-frequency = <32768>;
 		clock-output-names = "rome_sleep_clk";
+	};
+
+	/* WCD9335 MCLK: 9.6 MHz RPM DIV_CLK1 gated on PM8994 GPIO15. */
+	div1_mclk: divclk1 {
+		compatible = "gpio-gate-clock";
+		clocks = <&rpmcc RPM_SMD_DIV_CLK1>;
+		#clock-cells = <0>;
+		clock-frequency = <9600000>;
+		enable-gpios = <&pm8994_gpios 15 GPIO_ACTIVE_HIGH>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&audio_mclk_default>;
 	};
 
 	/*
@@ -204,9 +218,13 @@
 		};
 
 		/* Persistent ramoops slot shared with legacy 4.4/TWRP at 0x92900000. */
-		ramoops_mem: ramoops_mem@92900000 {
-			label = "ramoops_mem";
+		ramoops_mem: ramoops@92900000 {
+			compatible = "ramoops";
 			reg = <0 0x92900000 0 0x00100000>;
+			console-size = <0x00040000>;
+			pmsg-size = <0x00020000>;
+			record-size = <0x00010000>;
+			ftrace-size = <0x00010000>;
 		};
 	};
 
@@ -257,15 +275,6 @@
 		status = "okay";
 	};
 
-	ramoops {
-		compatible = "ramoops";
-		status = "okay";
-		memory-region = <&ramoops_mem>;
-		console-size = <0 0x00080000>;
-		pmsg-size = <0 0x00040000>;
-		record-size = <0 0x00008000>;
-		ftrace-size = <0 0x00020000>;
-	};
 };
 
 /* PM8994 PON + PMIC watchdog.  The bootloader leaves the PON watchdog
@@ -377,6 +386,33 @@
 		bias-pull-up;
 		output-high;
 	};
+
+	/* TFA9890 reset (TLMM 40): active-high pulse, left low for normal I2C. */
+	tfa_reset_default: tfa-reset-state {
+		pins = "gpio40";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+		output-low;
+	};
+
+	/* QCA6174 speaker path: QUAT_MI2S 48 kHz, 16-bit I2S to TFA9890. */
+	quat_mi2s_active: quat-mi2s-active-state {
+		quat-mi2s-clk {
+			pins = "gpio57", "gpio58", "gpio59";
+			function = "qua_mi2s";
+			drive-strength = <8>;
+			bias-disable;
+			output-high;
+		};
+
+		quat-mi2s-data {
+			pins = "gpio60", "gpio61", "gpio62";
+			function = "qua_mi2s";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
 };
 
 &ufshc {
@@ -432,7 +468,9 @@
  * bring-up (UART, USB, UFS, touch I2C) sit behind these SMMUs.
  */
 &lpass_q6_smmu {
-	status = "disabled";
+	status = "okay";
+	qcom,no-smr-check;
+	qcom,skip-init;
 };
 
 &mdp_smmu {
@@ -453,6 +491,14 @@
 
 /* QCA6174 control lines on PM8994 GPIO 8/9/18/19. */
 &pm8994_gpios {
+	audio_mclk_default: audio-mclk-state {
+		pins = "gpio15";
+		function = PMIC_GPIO_FUNC_FUNC1;
+		bias-disable;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+
 	wlan_en_default: wlan-en-state {
 		pins = "gpio8";
 		function = PMIC_GPIO_FUNC_NORMAL;
@@ -570,6 +616,15 @@
 	regulators {
 		compatible = "qcom,rpm-pm8994-regulators";
 
+		/* WCD9335 / UFS I/O 1.8 V rail: stock marks it always-on. */
+		vreg_s4a_1p8: s4 {
+			regulator-name = "vreg_s4a_1p8";
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
+			regulator-always-on;
+			regulator-boot-on;
+		};
+
 		/*
 		 * Stock G0345D drives qusb vdd from the RPM voltage-corner
 		 * resource smpa2 (pm8994_s2_corner): corner 1..7, no uV key.
@@ -625,6 +680,247 @@
 	firmware-name = "qcom/msm8996/gree/g0345d/slpi.mdt";
 	px-supply = <&vreg_lvs2a_1p8>;
 	status = "okay";
+};
+
+/* WCD9335 codec on SLIMbus: reset TLMM64, IRQ TLMM54, MCLK PM8994 GPIO15. */
+&slim_msm {
+	status = "okay";
+
+	slim@1 {
+		reg = <1>;
+		#address-cells = <2>;
+		#size-cells = <0>;
+
+		tasha_ifd: tas-ifd@0,0 {
+			compatible = "slim217,1a0";
+			reg = <0 0>;
+		};
+
+		wcd9335: codec@1,0 {
+			compatible = "slim217,1a0";
+			reg = <1 0>;
+
+			clock-names = "mclk", "slimbus";
+			clocks = <&div1_mclk>, <&rpmcc RPM_SMD_BB_CLK1>;
+			interrupt-parent = <&tlmm>;
+			interrupts = <54 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "intr1";
+			interrupt-controller;
+			#interrupt-cells = <1>;
+
+			pinctrl-names = "default";
+			pinctrl-0 = <&cdc_reset_active &wcd_intr_default>;
+			reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
+			slim-ifc-dev = <&tasha_ifd>;
+			#sound-dai-cells = <1>;
+
+			vdd-buck-supply = <&vreg_s4a_1p8>;
+			vdd-buck-sido-supply = <&vreg_s4a_1p8>;
+			vdd-tx-supply = <&vreg_s4a_1p8>;
+			vdd-rx-supply = <&vreg_s4a_1p8>;
+			vdd-io-supply = <&vreg_s4a_1p8>;
+			qcom,micbias2-microvolt = <2700000>;
+		};
+	};
+};
+
+/* ADSP firmware from the stock NON-HLOS image, used by q6afe/q6asm/q6routing. */
+&adsp_pil {
+	firmware-name = "qcom/msm8996/gree/g0345d/adsp.mdt";
+	status = "okay";
+};
+
+/* TFA9890 speaker amplifier on BLSP1 QUP6 (0x757a000), address 0x34. */
+&blsp1_i2c6 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* TFA traffic is tiny; keep QUP6 on the PIO path during early probe. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+
+	tfa9890_amp: audio-codec@34 {
+		compatible = "nxp,tfa9890";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&tfa_reset_default>;
+		reset-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
+		vddd-supply = <&vreg_s4a_1p8>;
+	};
+};
+
+&q6asmdai {
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	dai@0 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
+	};
+
+	dai@1 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
+	};
+
+	dai@2 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
+	};
+
+	dai@3 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA4>;
+	};
+
+	dai@4 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA5>;
+	};
+
+	dai@5 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA6>;
+	};
+
+	dai@6 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA7>;
+	};
+
+	dai@7 {
+		reg = <MSM_FRONTEND_DAI_MULTIMEDIA8>;
+	};
+};
+
+&q6afedai {
+	dai@22 {
+		reg = <QUATERNARY_MI2S_RX>;
+		qcom,sd-lines = <0>;
+	};
+};
+
+&sound {
+	compatible = "qcom,apq8096-sndcard";
+	model = "Gree G0345D";
+	pinctrl-names = "default";
+	pinctrl-0 = <&quat_mi2s_active>;
+	audio-routing = "RX_BIAS", "MCLK",
+			"MIC BIAS1", "MCLK",
+			"MIC BIAS2", "MCLK",
+			"MIC BIAS3", "MCLK",
+			"MIC BIAS4", "MCLK",
+			"AMIC2", "MIC BIAS2",
+			"AMIC3", "MIC BIAS2",
+			"AMIC4", "MIC BIAS2",
+			"AMIC5", "MIC BIAS4",
+			"AMIC6", "MIC BIAS4";
+
+	mm1-dai-link {
+		link-name = "MultiMedia1";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA1>;
+		};
+	};
+
+	mm2-dai-link {
+		link-name = "MultiMedia2";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
+		};
+	};
+
+	mm3-dai-link {
+		link-name = "MultiMedia3";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
+		};
+	};
+
+	mm4-dai-link {
+		link-name = "MultiMedia4";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA4>;
+		};
+	};
+
+	mm5-dai-link {
+		link-name = "MultiMedia5";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA5>;
+		};
+	};
+
+	mm6-dai-link {
+		link-name = "MultiMedia6";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA6>;
+		};
+	};
+
+	mm7-dai-link {
+		link-name = "MultiMedia7";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA7>;
+		};
+	};
+
+	mm8-dai-link {
+		link-name = "MultiMedia8";
+
+		cpu {
+			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>;
+		};
+	};
+
+	slim-dai-link {
+		link-name = "SLIM Playback";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_6_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcd9335 AIF4_PB>;
+		};
+	};
+
+	slimcap-dai-link {
+		link-name = "SLIM Capture";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_TX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcd9335 AIF1_CAP>;
+		};
+	};
+
+	speaker-dai-link {
+		link-name = "Speaker";
+
+		cpu {
+			sound-dai = <&q6afedai QUATERNARY_MI2S_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&tfa9890_amp>;
+		};
+	};
 };
 
 &hsusb_phy1 {

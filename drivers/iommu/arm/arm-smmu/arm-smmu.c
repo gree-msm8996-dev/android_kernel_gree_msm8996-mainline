@@ -994,6 +994,12 @@ static void arm_smmu_test_smr_masks(struct arm_smmu_device *smmu)
 	u32 smr;
 	int i;
 
+	if (of_find_property(smmu->dev->of_node, "qcom,no-smr-check", NULL)) {
+		smmu->streamid_mask = 0x7fff;
+		smmu->smr_mask_mask = 0x7fff;
+		return;
+	}
+
 	if (!smmu->smrs)
 		return;
 	/*
@@ -1672,9 +1678,11 @@ static void arm_smmu_device_reset(struct arm_smmu_device *smmu)
 		arm_smmu_write_sme(smmu, i);
 
 	/* Make sure all context banks are disabled and clear CB_FSR  */
-	for (i = 0; i < smmu->num_context_banks; ++i) {
-		arm_smmu_write_context_bank(smmu, i);
-		arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+	if (!of_find_property(smmu->dev->of_node, "qcom,skip-init", NULL)) {
+		for (i = 0; i < smmu->num_context_banks; ++i) {
+			arm_smmu_write_context_bank(smmu, i);
+			arm_smmu_cb_write(smmu, i, ARM_SMMU_CB_FSR, ARM_SMMU_CB_FSR_FAULT);
+		}
 	}
 
 	/* Invalidate the TLB, just in case */

@@ -7,6 +7,7 @@
  * Copyright (C) 2013 Sony Mobile Communications Inc.
  */
 
+#include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
@@ -60,6 +61,7 @@ struct tfa989x {
 	const struct tfa989x_rev *rev;
 	struct regulator *vddd_supply;
 	struct gpio_desc *rcv_gpiod;
+	struct gpio_desc *reset_gpiod;
 };
 
 static bool tfa989x_writeable_reg(struct device *dev, unsigned int reg)
@@ -341,6 +343,11 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 		return dev_err_probe(dev, PTR_ERR(tfa989x->vddd_supply),
 				     "Failed to get vddd regulator\n");
 
+	tfa989x->reset_gpiod = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(tfa989x->reset_gpiod))
+		return dev_err_probe(dev, PTR_ERR(tfa989x->reset_gpiod),
+				     "Failed to get reset GPIO\n");
+
 	if (tfa989x->rev->rev == TFA9897_REVISION) {
 		tfa989x->rcv_gpiod = devm_gpiod_get_optional(dev, "rcv", GPIOD_OUT_LOW);
 		if (IS_ERR(tfa989x->rcv_gpiod))
@@ -360,6 +367,14 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 	ret = devm_add_action_or_reset(dev, tfa989x_regulator_disable, tfa989x);
 	if (ret)
 		return ret;
+
+	/* Active-high reset pulse, then release low before touching I2C. */
+	if (tfa989x->reset_gpiod) {
+		gpiod_set_value_cansleep(tfa989x->reset_gpiod, 1);
+		msleep(1);
+		gpiod_set_value_cansleep(tfa989x->reset_gpiod, 0);
+		msleep(1);
+	}
 
 	/* Bypass regcache for reset and init sequence */
 	regcache_cache_bypass(regmap, true);

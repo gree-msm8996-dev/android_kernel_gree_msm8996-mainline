@@ -6,6 +6,7 @@
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <sound/pcm.h>
+#include <sound/pcm_params.h>
 #include "common.h"
 #include "qdsp6/q6afe.h"
 #include <dt-bindings/sound/qcom,q6dsp-lpass-ports.h>
@@ -21,9 +22,12 @@ static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
+	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	rate->min = rate->max = 48000;
 	channels->min = channels->max = 2;
+	snd_mask_none(fmt);
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 
 	return 0;
 }
@@ -73,7 +77,7 @@ static int g3_quat_startup(struct snd_pcm_substream *substream)
  if (ret) return ret;
  ret = snd_soc_dai_set_sysclk(cpu, Q6AFE_LPASS_CLK_ID_QUAD_MI2S_IBIT,
                                48000 * 2 * 16, SNDRV_PCM_STREAM_PLAYBACK);
- dev_info(cpu->dev, "L097 QUAT BCLK 1536000 rc=%d\\n", ret);
+ dev_dbg(cpu->dev, "QUAT MI2S BCLK 1536000 rc=%d\n", ret);
  return ret;
 }
 
