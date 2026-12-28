@@ -213,6 +213,15 @@ config INPUT_PM8941_PWRKEY
 	  To compile this driver as a module, choose M here: the module
 	  will be called pm8941-pwrkey.
 
+config INPUT_GPIO_VIBRATOR
+	tristate "GPIO LDO vibrator support"
+	depends on GPIOLIB && INPUT
+	select INPUT_FF_MEMLESS
+	select NEW_LEDS
+	select LEDS_CLASS
+	help
+	  Say Y here to enable support for a GPIO-controlled LDO vibrator.
+
 config INPUT_PM8XXX_VIBRATOR
 	tristate "Qualcomm PM8XXX vibrator support"
 	depends on MFD_PM8XXX || MFD_SPMI_PMIC
