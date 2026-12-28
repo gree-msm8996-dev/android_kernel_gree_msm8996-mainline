@@ -809,6 +809,10 @@
 };
 
 &q6afedai {
+	dai@2 {
+		reg = <SLIMBUS_0_RX>;
+	};
+
 	dai@22 {
 		reg = <QUATERNARY_MI2S_RX>;
 		qcom,sd-lines = <0>;
@@ -956,6 +960,22 @@
 
 		codec {
 			sound-dai = <&tfa9890_amp>;
+		};
+	};
+
+	handset-dai-link {
+		link-name = "Handset";
+
+		cpu {
+			sound-dai = <&q6afedai SLIMBUS_0_RX>;
+		};
+
+		platform {
+			sound-dai = <&q6routing>;
+		};
+
+		codec {
+			sound-dai = <&wcd9335 AIF1_PB>;
 		};
 	};
 };
