@@ -169,20 +169,6 @@
 			reg = <0 0x85800000 0 0x3000000>;
 		};
 
-		/* NON-HLOS modem image region, loaded by TZ. */
-		modem_region: modem@88800000 {
-			compatible = "removed-dma-pool";
-			no-map;
-			reg = <0 0x88800000 0 0x6200000>;
-		};
-
-		/* TZ runtime pool and aboot scratch. */
-		peripheral_region: peripheral@8ea00000 {
-			compatible = "removed-dma-pool";
-			no-map;
-			reg = <0 0x8ea00000 0 0x2d00000>;
-		};
-
 		/* Running aboot image (1 MiB partition plus guard). */
 		abl_region: abl@91600000 {
 			compatible = "removed-dma-pool";
@@ -478,7 +464,7 @@
 };
 
 &venus_smmu {
-	status = "disabled";
+	status = "okay";
 };
 
 &vfe_smmu {
@@ -1233,4 +1219,16 @@
 			};
 		};
 	};
+};
+
+&venus {
+	firmware-name = "qcom/msm8996/gree/g0345d/venus.mdt";
+	status = "okay";
+};
+
+&mss_pil {
+	pll-supply = <&vreg_l12a_1p8>;
+	firmware-name = "qcom/msm8996/gree/g0345d/mba.mbn",
+			"qcom/msm8996/gree/g0345d/modem.mdt";
+	status = "okay";
 };
