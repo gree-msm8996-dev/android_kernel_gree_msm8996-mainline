@@ -19,6 +19,7 @@
 #include <dt-bindings/spmi/spmi.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
 #include <dt-bindings/sound/qcom,q6asm.h>
+#include <dt-bindings/sound/qcom,q6voice.h>
 #include <dt-bindings/sound/qcom,wcd9335.h>
 
 / {
@@ -891,6 +892,22 @@
 
 		cpu {
 			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA8>;
+		};
+	};
+
+	voice-dai-link {
+		link-name = "CS-Voice";
+
+		cpu {
+			sound-dai = <&q6voicedai CS_VOICE>;
+		};
+	};
+
+	volte-dai-link {
+		link-name = "VoLTE";
+
+		cpu {
+			sound-dai = <&q6voicedai VOLTE>;
 		};
 	};
 
