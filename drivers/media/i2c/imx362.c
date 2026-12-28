@@ -10,6 +10,7 @@
 
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
@@ -71,6 +72,8 @@
 #define IMX362_VCM_REG_AFEN		0x8205
 #define IMX362_VCM_REG_DAC_MSB		0x00f2
 #define IMX362_VCM_REG_DAC_LSB		0x00f3
+#define IMX362_VCM_REG_HW_DAMP1		0x00f1
+#define IMX362_VCM_REG_HW_DAMP0		0x00f0
 #define IMX362_VCM_FOCUS_MIN		0
 #define IMX362_VCM_FOCUS_MAX		1023
 #define IMX362_VCM_FOCUS_DEFAULT	310
@@ -98,6 +101,7 @@ static const char * const imx362_supply_names[] = {
 	"vdig",		/* Digital core power, 1.05 V */
 	"vio",		/* I/O power, 1.8 V */
 	"vana",		/* Analog power, 2.85 V */
+	"vaf",		/* BU63165 VCM/OIS supply, 2.85 V */
 };
 
 /* Mode register tables extracted from stock libmmcamera_imx362.so. */
@@ -515,76 +519,259 @@ static int imx362_write_digital_gain(struct imx362 *imx362, u32 val)
 	return ret;
 }
 
-static int imx362_vcm_write(struct imx362 *imx362, u16 reg, u16 val)
+static int vcm_init_mode = 0; /* 0=full fw, 1=VCOSET0+VCOSET1, 2=VCOSET1 only */
+module_param(vcm_init_mode, int, 0644);
+static int vcm_fw_chunk = 10; /* old proto: firmware bytes after opcode per I2C write */
+module_param(vcm_fw_chunk, int, 0644);
+static int vcm_fw_proto = 1; /* 0=old repeated opcode, 1=stock 32-byte window */
+module_param(vcm_fw_proto, int, 0644);
+static int vcm_post_init = 1; /* send stock OIS enable / DisableShiftOIS */
+module_param(vcm_post_init, int, 0644);
+static int vcm_dac_mode = 1; /* 1=combined F2 hi lo, 0=separate F2/F3 writes */
+module_param(vcm_dac_mode, int, 0644);
+static int vcm_f0 = 0; /* F0 byte written on focus moves */
+module_param(vcm_f0, int, 0644);
+static int vcm_f1 = 0; /* F1 byte written on focus moves */
+module_param(vcm_f1, int, 0644);
+static int vcm_gyro = 1; /* send gyro enable in full init */
+module_param(vcm_gyro, int, 0644);
+static int vcm_default_focus = 310;
+module_param(vcm_default_focus, int, 0644);
+
+static int imx362_vcm_raw_write(struct imx362 *imx362, const u8 *buf,
+				int len)
 {
-	u8 buf[4] = {
-		reg >> 8, reg & 0xff,
-		val >> 8, val & 0xff,
-	};
 	struct i2c_msg msg = {
 		.addr = IMX362_VCM_I2C_ADDR,
 		.flags = 0,
-		.len = sizeof(buf),
-		.buf = buf,
+		.len = len,
+		.buf = (u8 *)buf,
 	};
 	int ret;
 
 	ret = i2c_transfer(imx362->client->adapter, &msg, 1);
 	if (ret != 1) {
 		dev_err_ratelimited(imx362->dev,
-				    "VCM write 0x%04x=0x%04x failed: %d\n",
-				    reg, val, ret < 0 ? ret : -EIO);
+				    "VCM write (%d bytes) failed: %d\n",
+				    len, ret < 0 ? ret : -EIO);
 		return ret < 0 ? ret : -EIO;
 	}
 	return 0;
+}
+
+/* BU63165 peripheral write: opcode 0x82, 8-bit address, LE 16-bit data. */
+static int imx362_vcm_peripheral_write(struct imx362 *imx362, u8 reg, u16 val)
+{
+	u8 buf[4] = { 0x82, reg, val & 0xff, val >> 8 };
+
+	return imx362_vcm_raw_write(imx362, buf, sizeof(buf));
+}
+
+static int imx362_vcm_send_fw(struct imx362 *imx362, const char *name,
+			      u8 opcode)
+{
+	const struct firmware *fw;
+	u8 buf[12];
+	size_t off;
+	int ret = 0;
+
+	ret = request_firmware(&fw, name, imx362->dev);
+	if (ret) {
+		dev_warn(imx362->dev, "BU63165 firmware %s not found: %d\n",
+			 name, ret);
+		return ret;
+	}
+
+	if (vcm_fw_proto == 1) {
+		/*
+		 * Stock OIS download() sends 32-byte blocks with
+		 * i2c_write_seq(opcode, block, 32).  The CCI driver splits
+		 * that into 10-byte wire packets with an incremented address
+		 * byte (opcode+0, +9, +18, +27), i.e. a 32-byte window at
+		 * 0x80..0x9f.  Mainline CCI only accepts one <=10-byte
+		 * message, so reproduce the same four packets by hand.
+		 */
+		for (off = 0; off < fw->size; off += 32) {
+			size_t block = min_t(size_t, fw->size - off, 32);
+			size_t frag;
+
+			for (frag = 0; frag < block; frag += 9) {
+				size_t chunk = min_t(size_t, block - frag, 9);
+
+				buf[0] = opcode + frag;
+				memcpy(buf + 1, fw->data + off + frag, chunk);
+				ret = imx362_vcm_raw_write(imx362, buf,
+							   chunk + 1);
+				if (ret) {
+					dev_warn(imx362->dev,
+						 "BU63165 %s block %zu frag %zu failed: %d\n",
+						 name, off / 32, frag, ret);
+					goto out;
+				}
+			}
+		}
+	} else {
+		int chunk_max = clamp(vcm_fw_chunk, 1, 10);
+
+		for (off = 0; off < fw->size; off += chunk_max) {
+			size_t chunk = min_t(size_t, fw->size - off, chunk_max);
+
+			buf[0] = opcode;
+			memcpy(buf + 1, fw->data + off, chunk);
+			ret = imx362_vcm_raw_write(imx362, buf, chunk + 1);
+			if (ret) {
+				dev_warn(imx362->dev,
+					 "BU63165 %s download failed at %zu: %d\n",
+					 name, off, ret);
+				break;
+			}
+		}
+	}
+out:
+	release_firmware(fw);
+
+	return ret;
 }
 
 static int imx362_vcm_write8(struct imx362 *imx362, u16 reg, u8 val)
 {
-	u8 buf[3] = { reg >> 8, reg & 0xff, val };
-	struct i2c_msg msg = {
-		.addr = IMX362_VCM_I2C_ADDR,
-		.flags = 0,
-		.len = sizeof(buf),
-		.buf = buf,
-	};
-	int ret;
+	/*
+	 * The stock actuator register table uses BYTE_ADDR/BYTE_DATA writes
+	 * for BU63165 (0x00f2 = DAC MSB, 0x00f3 = DAC LSB).
+	 */
+	u8 buf[2] = { reg & 0xff, val };
 
-	ret = i2c_transfer(imx362->client->adapter, &msg, 1);
-	if (ret != 1) {
-		dev_err_ratelimited(imx362->dev,
-				    "VCM byte write 0x%04x=0x%02x failed: %d\n",
-				    reg, val, ret < 0 ? ret : -EIO);
-		return ret < 0 ? ret : -EIO;
-	}
-	return 0;
+	return imx362_vcm_raw_write(imx362, buf, sizeof(buf));
 }
 
 static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos);
+static int imx362_power_on(struct device *dev);
+static int imx362_power_off(struct device *dev);
+
+static int imx362_vcm_power_cycle(struct imx362 *imx362)
+{
+	/*
+	 * A partial VAF-only toggle leaves the BU63165 VDDIO/I2C block alive
+	 * and can leave a timed-out transfer holding the shared CCI bus.
+	 * Power down and up the whole camera rail set (including VDDIO) so
+	 * the VCM starts from a clean reset state.
+	 */
+	imx362_power_off(imx362->dev);
+	fsleep(10000);
+	return imx362_power_on(imx362->dev);
+}
+
+static int imx362_vcm_init_once(struct imx362 *imx362)
+{
+	static const u16 vcoset0[][2] = {
+		{ 0x62, 0x03bf }, { 0x63, 0x059f }, { 0x64, 0x4060 },
+		{ 0x60, 0x3011 }, { 0x65, 0x0080 }, { 0x61, 0x8002 },
+		{ 0x61, 0x8003 }, { 0x61, 0x8809 },
+	};
+	int ret;
+	unsigned int i;
+
+	if (vcm_init_mode <= 1) {
+		/* BU63165 clock/PLL setup (same sequence as stock OIS init). */
+		for (i = 0; i < ARRAY_SIZE(vcoset0); i++) {
+			ret = imx362_vcm_peripheral_write(imx362, vcoset0[i][0],
+							  vcoset0[i][1]);
+			if (ret)
+				return ret;
+			fsleep(1000);
+		}
+	}
+
+	if (vcm_init_mode == 0) {
+		ret = imx362_vcm_send_fw(imx362, "bu63165.prog", 0x80);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_send_fw(imx362, "bu63165.coeff", 0x88);
+		if (ret)
+			return ret;
+	}
+
+	if (vcm_init_mode <= 2) {
+		/* Stock actuator init settings: VCOSET1 0x05 = 0x000c, 0x000d. */
+		ret = imx362_vcm_peripheral_write(imx362, 0x05, 0x000c);
+		if (ret)
+			return ret;
+		fsleep(2000);
+		ret = imx362_vcm_peripheral_write(imx362, 0x05, 0x000d);
+		if (ret)
+			return ret;
+		fsleep(30000);
+	}
+
+	if (vcm_init_mode == 0 && vcm_gyro) {
+		ret = imx362_vcm_peripheral_write(imx362, 0x18, 0x000f);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_peripheral_write(imx362, 0x1b, 0x6b01);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_peripheral_write(imx362, 0x1c, 0x0000);
+		if (ret)
+			return ret;
+		fsleep(30000);
+	}
+
+	if (vcm_init_mode == 0 && vcm_post_init) {
+		u8 cmd[2] = { 0x8c, 0x01 }; /* _cmd_8C_EI */
+
+		ret = imx362_vcm_raw_write(imx362, cmd, sizeof(cmd));
+		if (ret)
+			return ret;
+		fsleep(30000);
+		/* DisableShiftOIS(): per 0x8b=0, per 0xcb=0. */
+		ret = imx362_vcm_peripheral_write(imx362, 0x8b, 0x0000);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_peripheral_write(imx362, 0xcb, 0x0000);
+		if (ret)
+			return ret;
+		fsleep(2000);
+	}
+
+	dev_info(imx362->dev,
+		 "BU63165 VCM init done (mode=%d proto=%d chunk=%d post=%d dac_mode=%d f0=0x%02x f1=0x%02x)\n",
+		 vcm_init_mode, vcm_fw_proto, vcm_fw_chunk, vcm_post_init,
+		 vcm_dac_mode, vcm_f0 & 0xff, vcm_f1 & 0xff);
+	return imx362_vcm_set_focus(imx362,
+				    clamp(vcm_default_focus,
+					  IMX362_VCM_FOCUS_MIN,
+					  IMX362_VCM_FOCUS_MAX));
+}
 
 static int imx362_vcm_init(struct imx362 *imx362)
 {
-	int ret;
+	int attempt, ret;
 
-	ret = imx362_vcm_write(imx362, 0x8205, 0x0c00);
-	if (ret)
-		return ret;
-	fsleep(1000);
-	ret = imx362_vcm_write(imx362, 0x8205, 0x0d00);
-	if (ret)
-		return ret;
-	fsleep(1000);
-	ret = imx362_vcm_write(imx362, 0x8230, 0xe801);
-	if (ret)
-		return ret;
-	ret = imx362_vcm_write(imx362, 0x8231, 0xad01);
-	if (ret)
-		return ret;
-
-	ret = imx362_vcm_set_focus(imx362, IMX362_VCM_FOCUS_DEFAULT);
-	if (!ret) {
-		imx362->vcm_initialized = true;
-		dev_info(imx362->dev, "BU63165 VCM initialised\n");
+	/*
+	 * BU63165 occasionally ends a transfer without completing the CCI
+	 * report.  Stock ignores write errors and carries on; the VCM needs a
+	 * complete sequence, so retry the whole sequence after cycling its
+	 * VAF rail instead.
+	 */
+	for (attempt = 0; attempt < 4; attempt++) {
+		ret = imx362_vcm_power_cycle(imx362);
+		if (ret) {
+			dev_warn(imx362->dev,
+				 "BU63165 power cycle failed: %d\n", ret);
+			continue;
+		}
+		ret = imx362_vcm_init_once(imx362);
+		if (!ret) {
+			imx362->vcm_initialized = true;
+			imx362->vcm_failed = false;
+			dev_info(imx362->dev,
+				 "BU63165 VCM initialised (attempt %d)\n",
+				 attempt + 1);
+			return 0;
+		}
+		dev_warn(imx362->dev,
+			 "BU63165 init attempt %d failed: %d\n",
+			 attempt + 1, ret);
 	}
 
 	return ret;
@@ -595,12 +782,31 @@ static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos)
 	int ret;
 
 	pos = clamp(pos, IMX362_VCM_FOCUS_MIN, IMX362_VCM_FOCUS_MAX);
-	ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_MSB,
-				(pos >> 8) & 0xff);
+	dev_info_ratelimited(imx362->dev, "VCM focus -> %u\n", pos);
+	if (vcm_dac_mode == 1) {
+		/* Stock QCOM packs consecutive F2/F3 into one F2 hi lo write. */
+		u8 buf[3] = { 0xf2, (pos >> 8) & 0xff, pos & 0xff };
+
+		ret = imx362_vcm_raw_write(imx362, buf, sizeof(buf));
+		if (ret)
+			return ret;
+	} else {
+		ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_MSB,
+					(pos >> 8) & 0xff);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_LSB,
+					pos & 0xff);
+		if (ret)
+			return ret;
+	}
+	/* Stock BU63165 reg table also writes F1 and F0 on every move. */
+	ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_HW_DAMP1,
+				vcm_f1 & 0xff);
 	if (ret)
 		return ret;
-	return imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_LSB,
-				 pos & 0xff);
+	return imx362_vcm_write8(imx362, IMX362_VCM_REG_HW_DAMP0,
+				 vcm_f0 & 0xff);
 }
 
 static int imx362_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -789,6 +995,18 @@ static int imx362_enable_streams(struct v4l2_subdev *sd,
 	ret = pm_runtime_resume_and_get(imx362->dev);
 	if (ret)
 		return ret;
+
+	/*
+	 * Bring up the BU63165 VCM before programming/streaming the sensor:
+	 * its init may power-cycle the shared camera rails, after which the
+	 * sensor still needs its software reset and register configuration.
+	 */
+	ret = imx362_vcm_init(imx362);
+	if (ret) {
+		dev_warn(imx362->dev, "BU63165 VCM init failed: %d\n", ret);
+		imx362->vcm_initialized = false;
+		imx362->vcm_failed = true;
+	}
 
 	ret = cci_write(imx362->regmap, IMX362_REG_SOFTWARE_RESET, 0x01, NULL);
 	if (ret)
@@ -1032,7 +1250,7 @@ static int imx362_power_on(struct device *dev)
 
 	gpiod_set_value_cansleep(imx362->af_pwdm_gpio, 1);
 	gpiod_set_value_cansleep(imx362->vaf_gpio, 1);
-	fsleep(3000);
+	fsleep(20000);
 
 	/*
 	 * The BU63165 VCM/OIS shares CCI master 0 with the sensor.  Its
@@ -1040,7 +1258,7 @@ static int imx362_power_on(struct device *dev)
 	 * hung VCM transfer would also break the sensor's chip-id probe.
 	 */
 	imx362->vcm_initialized = false;
-	imx362->vcm_failed = true;
+	imx362->vcm_failed = false;
 
 	return 0;
 

@@ -268,21 +268,36 @@ static void cci_init(struct cci *cci)
 	}
 }
 
-static int cci_reset(struct cci *cci)
+static int cci_reset(struct cci *cci, u8 master)
 {
-	/*
-	 * we reset the whole controller, here and for implicity use
-	 * master[0].xxx for waiting on it.
-	 */
-	reinit_completion(&cci->master[0].irq_complete);
-	writel(CCI_RESET_CMD_MASK, cci->base + CCI_RESET_CMD);
+	u32 mask = master ? CCI_RESET_CMD_M1_MASK : CCI_RESET_CMD_M0_MASK;
+	int ret;
 
-	if (!wait_for_completion_timeout(&cci->master[0].irq_complete,
-					 CCI_TIMEOUT)) {
-		dev_err(cci->dev, "CCI reset timeout\n");
-		return -ETIMEDOUT;
+	/*
+	 * A master stuck mid-transfer (e.g. a slave holding SDA/SCL low after
+	 * a timeout) does not recover from a raw reset command on this
+	 * controller.  Halt the master first, as the downstream driver does;
+	 * the halt ACK handler in the ISR issues the master reset command and
+	 * the reset-done ACK completes irq_complete.
+	 */
+	reinit_completion(&cci->master[master].irq_complete);
+	writel(BIT(master), cci->base + CCI_HALT_REQ);
+
+	ret = wait_for_completion_timeout(&cci->master[master].irq_complete,
+					  CCI_TIMEOUT);
+	if (!ret) {
+		/* Halt may never ACK; issue a direct master reset anyway. */
+		reinit_completion(&cci->master[master].irq_complete);
+		writel(mask, cci->base + CCI_RESET_CMD);
+		ret = wait_for_completion_timeout(
+				&cci->master[master].irq_complete, CCI_TIMEOUT);
+		if (!ret) {
+			dev_err(cci->dev, "master %u reset timeout\n", master);
+			return -ETIMEDOUT;
+		}
 	}
 
+	cci->master[master].status = 0;
 	cci_init(cci);
 
 	return 0;
@@ -303,14 +318,14 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 					 CCI_TIMEOUT)) {
 		dev_dbg(cci->dev, "master %d queue %d timeout\n",
 			master, queue);
-		cci_reset(cci);
+		cci_reset(cci, master);
 		return -ETIMEDOUT;
 	}
 
 	if (cci->master[master].status < 0) {
 		dev_dbg(cci->dev, "master %d queue %d error %d\n",
 			master, queue, cci->master[master].status);
-		cci_reset(cci);
+		cci_reset(cci, master);
 	}
 
 	return cci->master[master].status;
@@ -349,7 +364,11 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	if (ret < 0)
 		return ret;
 
-	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
+	/*
+	 * Match the vendor CCI client settings: retry count in bits 16-17
+	 * (stock uses 3 for OIS/actuator transfers), id_map in bits 18-19.
+	 */
+	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4 | (3 << 16);
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
 	val = CCI_I2C_READ | len << 4;
@@ -402,7 +421,8 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	if (ret < 0)
 		return ret;
 
-	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4;
+	/* Vendor CCI client retry count: 3 retries (bits 16-17). */
+	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4 | (3 << 16);
 	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
 
 	load[i++] = CCI_I2C_WRITE | len << 4;
@@ -617,7 +637,7 @@ static int cci_probe(struct platform_device *pdev)
 	val = readl(cci->base + CCI_HW_VERSION);
 	dev_dbg(dev, "CCI HW version = 0x%08x", val);
 
-	ret = cci_reset(cci);
+	ret = cci_reset(cci, 0);
 	if (ret < 0)
 		goto disable_clocks;
 
@@ -730,6 +750,55 @@ static const struct cci_data cci_v1_5_data = {
 	},
 };
 
+static const struct cci_data cci_msm8996_data = {
+	.num_masters = 2,
+	.queue_size = { 64, 16 },
+	.quirks = {
+		/*
+		 * The MSM8996 CCI write command carries at most 10 bytes on
+		 * the wire; longer transfers time out and wedge the master.
+		 */
+		.max_write_len = 10,
+		.max_read_len = 12,
+	},
+	.params[I2C_MODE_STANDARD] = {
+		.thigh = 201,
+		.tlow = 174,
+		.tsu_sto = 204,
+		.tsu_sta = 231,
+		.thd_dat = 22,
+		.thd_sta = 162,
+		.tbuf = 227,
+		.scl_stretch_en = 0,
+		.trdhld = 6,
+		.tsp = 3
+	},
+	.params[I2C_MODE_FAST] = {
+		.thigh = 38,
+		.tlow = 56,
+		.tsu_sto = 40,
+		.tsu_sta = 40,
+		.thd_dat = 22,
+		.thd_sta = 35,
+		.tbuf = 62,
+		.scl_stretch_en = 0,
+		.trdhld = 6,
+		.tsp = 3
+	},
+	.params[I2C_MODE_FAST_PLUS] = {
+		.thigh = 16,
+		.tlow = 22,
+		.tsu_sto = 17,
+		.tsu_sta = 18,
+		.thd_dat = 16,
+		.thd_sta = 15,
+		.tbuf = 24,
+		.scl_stretch_en = 0,
+		.trdhld = 3,
+		.tsp = 3
+	},
+};
+
 static const struct cci_data cci_v2_data = {
 	.num_masters = 2,
 	.queue_size = { 64, 16 },
@@ -824,7 +893,7 @@ static const struct of_device_id cci_dt_match[] = {
 	{ .compatible = "qcom,msm8226-cci", .data = &cci_v1_data},
 	{ .compatible = "qcom,msm8953-cci", .data = &cci_msm8953_data},
 	{ .compatible = "qcom,msm8974-cci", .data = &cci_v1_5_data},
-	{ .compatible = "qcom,msm8996-cci", .data = &cci_v2_data},
+	{ .compatible = "qcom,msm8996-cci", .data = &cci_msm8996_data},
 
 
 	/*

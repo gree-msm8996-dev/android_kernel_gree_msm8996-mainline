@@ -1185,6 +1185,7 @@
 		vdig-supply = <&vreg_l27a_1p05>;
 		vio-supply = <&vreg_lvs1a_1p8>;
 		vana-supply = <&cam_rear_vana>;
+		vaf-supply = <&vreg_l23a_2p85>;
 
 		af-pwdm-gpios = <&tlmm 32 GPIO_ACTIVE_HIGH>;
 		vaf-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
