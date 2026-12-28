@@ -189,6 +189,16 @@ config VIDEO_IMX258
 	  To compile this driver as a module, choose M here: the
 	  module will be called imx258.
 
+config VIDEO_IMX362
+	tristate "Sony IMX362 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Sony
+	  IMX362 camera sensor.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called imx362.
+
 config VIDEO_IMX274
 	tristate "Sony IMX274 sensor support"
 	select REGMAP_I2C

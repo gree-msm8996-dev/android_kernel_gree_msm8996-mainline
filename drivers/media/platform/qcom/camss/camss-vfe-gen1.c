@@ -152,9 +152,17 @@ static void vfe_output_frame_drop(struct vfe_device *vfe,
 	u8 drop_period;
 	unsigned int i;
 
-	/* We need to toggle update period to be valid on next frame */
-	output->drop_update_idx++;
-	output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
+	/*
+	 * We need to toggle update period to be valid on next frame. Toggle
+	 * it once per register update: toggled again before the hardware
+	 * takes it, the period would not change and the pattern would not
+	 * restart, which drops frames until the current period ends.
+	 */
+	if (!output->gen1.drop_update_pending) {
+		output->drop_update_idx++;
+		output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
+		output->gen1.drop_update_pending = 1;
+	}
 	drop_period = VFE_FRAME_DROP_VAL + output->drop_update_idx;
 
 	for (i = 0; i < output->wm_num; i++) {
@@ -320,6 +328,7 @@ static int vfe_get_output(struct vfe_line *line)
 	}
 
 	output->drop_update_idx = 0;
+	output->gen1.drop_update_pending = 0;
 
 	spin_unlock_irqrestore(&vfe->output_lock, flags);
 
@@ -549,6 +558,7 @@ static void vfe_isr_reg_update(struct vfe_device *vfe, enum vfe_line_id line_id)
 	vfe->res->hw_ops->reg_update_clear(vfe, line_id);
 
 	output = &line->output;
+	output->gen1.drop_update_pending = 0;
 
 	if (output->wait_reg_update) {
 		output->wait_reg_update = 0;

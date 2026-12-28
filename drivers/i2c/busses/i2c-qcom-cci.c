@@ -301,7 +301,7 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 
 	if (!wait_for_completion_timeout(&cci->master[master].irq_complete,
 					 CCI_TIMEOUT)) {
-		dev_err(cci->dev, "master %d queue %d timeout\n",
+		dev_dbg(cci->dev, "master %d queue %d timeout\n",
 			master, queue);
 		cci_reset(cci);
 		return -ETIMEDOUT;
@@ -418,6 +418,14 @@ static int cci_i2c_write(struct cci *cci, u16 master,
 	return cci_run_queue(cci, master, queue);
 }
 
+static int cci_xfer_msg(struct cci *cci, u16 master, struct i2c_msg *msg)
+{
+	if (msg->flags & I2C_M_RD)
+		return cci_i2c_read(cci, master, msg->addr, msg->buf, msg->len);
+
+	return cci_i2c_write(cci, master, msg->addr, msg->buf, msg->len);
+}
+
 static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 {
 	struct cci_master *cci_master = i2c_get_adapdata(adap);
@@ -429,17 +437,23 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 		goto err;
 
 	for (i = 0; i < num; i++) {
-		if (msgs[i].flags & I2C_M_RD)
-			ret = cci_i2c_read(cci, cci_master->master,
-					   msgs[i].addr, msgs[i].buf,
-					   msgs[i].len);
-		else
-			ret = cci_i2c_write(cci, cci_master->master,
-					    msgs[i].addr, msgs[i].buf,
-					    msgs[i].len);
+		ret = cci_xfer_msg(cci, cci_master->master, &msgs[i]);
 
-		if (ret < 0)
+		/*
+		 * A master can hang on its next transfer when the bus lost
+		 * power while it was idle, e.g. with pull-ups powered together
+		 * with the client device. The timeout has reset the
+		 * controller, so try once more.
+		 */
+		if (ret == -ETIMEDOUT)
+			ret = cci_xfer_msg(cci, cci_master->master, &msgs[i]);
+
+		if (ret < 0) {
+			if (ret == -ETIMEDOUT)
+				dev_err(cci->dev, "master %d timeout\n",
+					cci_master->master);
 			break;
+		}
 	}
 
 	if (!ret)
