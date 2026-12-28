@@ -75,6 +75,7 @@
 #define CCI_I2C_REPORT		8
 #define CCI_I2C_WRITE		9
 #define CCI_I2C_READ		10
+#define CCI_I2C_WRITE_DISABLE_P	11
 
 #define CCI_I2C_REPORT_IRQ_EN	BIT(8)
 
@@ -405,6 +406,64 @@ static int cci_i2c_read(struct cci *cci, u16 master,
 	return 0;
 }
 
+static int cci_i2c_write_read(struct cci *cci, u16 master, u16 addr,
+			      const u8 *wbuf, u16 wlen, u8 *rbuf, u16 rlen)
+{
+	u32 val, words_read, words_exp;
+	u8 queue = QUEUE_1;
+	u8 load[12] = { 0 };
+	int i = 0, j, index = 0, ret;
+	bool first = true;
+
+	ret = cci_validate_queue(cci, master, queue);
+	if (ret < 0)
+		return ret;
+
+	val = CCI_I2C_SET_PARAM | (addr & 0x7f) << 4 | (3 << 16);
+	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+
+	load[i++] = CCI_I2C_WRITE_DISABLE_P | (wlen << 4);
+	for (j = 0; j < wlen; j++)
+		load[i++] = wbuf[j];
+
+	for (j = 0; j < i; j += 4) {
+		val = load[j];
+		val |= load[j + 1] << 8;
+		val |= load[j + 2] << 16;
+		val |= load[j + 3] << 24;
+		writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+	}
+
+	val = CCI_I2C_READ | rlen << 4;
+	writel(val, cci->base + CCI_I2C_Mm_Qn_LOAD_DATA(master, queue));
+
+	ret = cci_run_queue(cci, master, queue);
+	if (ret < 0)
+		return ret;
+
+	words_read = readl(cci->base + CCI_I2C_Mm_READ_BUF_LEVEL(master));
+	words_exp = rlen / 4 + 1;
+	if (words_read != words_exp) {
+		dev_err(cci->dev, "words read = %d, words expected = %d\n",
+			words_read, words_exp);
+		return -EIO;
+	}
+
+	do {
+		val = readl(cci->base + CCI_I2C_Mm_READ_DATA(master));
+
+		for (i = 0; i < 4 && index < rlen; i++) {
+			if (first) {
+				first = false;
+				continue;
+			}
+			rbuf[index++] = (val >> (i * 8)) & 0xff;
+		}
+	} while (--words_read);
+
+	return 0;
+}
+
 static int cci_i2c_write(struct cci *cci, u16 master,
 			 u16 addr, u8 *buf, u16 len)
 {
@@ -463,16 +522,27 @@ static int cci_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[], int num)
 		goto err;
 
 	for (i = 0; i < num; i++) {
-		ret = cci_xfer_msg(cci, cci_master->master, &msgs[i]);
-
-		/*
-		 * A master can hang on its next transfer when the bus lost
-		 * power while it was idle, e.g. with pull-ups powered together
-		 * with the client device. The timeout has reset the
-		 * controller, so try once more.
-		 */
-		if (ret == -ETIMEDOUT)
+		if (i + 1 < num &&
+		    !(msgs[i].flags & I2C_M_RD) &&
+		    (msgs[i + 1].flags & I2C_M_RD) &&
+		    msgs[i].addr == msgs[i + 1].addr &&
+		    msgs[i].len > 0 &&
+		    msgs[i].len <= cci->data->quirks.max_write_len) {
+			ret = cci_i2c_write_read(cci, cci_master->master,
+						 msgs[i].addr,
+						 msgs[i].buf, msgs[i].len,
+						 msgs[i + 1].buf, msgs[i + 1].len);
+			if (ret == -ETIMEDOUT)
+				ret = cci_i2c_write_read(cci, cci_master->master,
+							 msgs[i].addr,
+							 msgs[i].buf, msgs[i].len,
+							 msgs[i + 1].buf, msgs[i + 1].len);
+			i++;
+		} else {
 			ret = cci_xfer_msg(cci, cci_master->master, &msgs[i]);
+			if (ret == -ETIMEDOUT)
+				ret = cci_xfer_msg(cci, cci_master->master, &msgs[i]);
+		}
 
 		if (ret < 0) {
 			if (ret == -ETIMEDOUT)

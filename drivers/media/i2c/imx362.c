@@ -521,19 +521,19 @@ static int imx362_write_digital_gain(struct imx362 *imx362, u32 val)
 
 static int vcm_init_mode = 0; /* 0=full fw, 1=VCOSET0+VCOSET1, 2=VCOSET1 only */
 module_param(vcm_init_mode, int, 0644);
-static int vcm_fw_chunk = 10; /* old proto: firmware bytes after opcode per I2C write */
+static int vcm_fw_chunk = 9; /* old proto: firmware bytes after opcode per I2C write */
 module_param(vcm_fw_chunk, int, 0644);
-static int vcm_fw_proto = 1; /* 0=old repeated opcode, 1=stock 32-byte window */
+static int vcm_fw_proto = 0; /* 0=old repeated opcode, 1=stock 32-byte window */
 module_param(vcm_fw_proto, int, 0644);
-static int vcm_post_init = 1; /* send stock OIS enable / DisableShiftOIS */
+static int vcm_post_init = 0; /* send stock OIS enable / DisableShiftOIS */
 module_param(vcm_post_init, int, 0644);
-static int vcm_dac_mode = 1; /* 1=combined F2 hi lo, 0=separate F2/F3 writes */
+static int vcm_dac_mode = 2; /* 2=stock msm_actuator F2=LSB F3=MSB F1 F0, 0=F2=MSB F3=LSB, 1=combined F2 hi lo, 3=F0123 5-byte */
 module_param(vcm_dac_mode, int, 0644);
-static int vcm_f0 = 0; /* F0 byte written on focus moves */
+static int vcm_f0 = 0x90; /* F0 byte written on focus moves (stock libactuator_bu63165 hw_params=0x90) */
 module_param(vcm_f0, int, 0644);
 static int vcm_f1 = 0; /* F1 byte written on focus moves */
 module_param(vcm_f1, int, 0644);
-static int vcm_gyro = 1; /* send gyro enable in full init */
+static int vcm_gyro = 0; /* send gyro enable in full init */
 module_param(vcm_gyro, int, 0644);
 static int vcm_default_focus = 310;
 module_param(vcm_default_focus, int, 0644);
@@ -565,6 +565,42 @@ static int imx362_vcm_peripheral_write(struct imx362 *imx362, u8 reg, u16 val)
 	u8 buf[4] = { 0x82, reg, val & 0xff, val >> 8 };
 
 	return imx362_vcm_raw_write(imx362, buf, sizeof(buf));
+}
+
+/* BU63165 memory write: opcode 0x84, 8-bit address, LE 16-bit data. */
+static int imx362_vcm_mem_write(struct imx362 *imx362, u8 reg, u16 val)
+{
+	u8 buf[4] = { 0x84, reg, val & 0xff, val >> 8 };
+
+	return imx362_vcm_raw_write(imx362, buf, sizeof(buf));
+}
+
+/* BU63165 memory read: opcode 0x84, 8-bit address -> 16-bit BE data. */
+static int imx362_vcm_mem_read(struct imx362 *imx362, u8 reg, u16 *val)
+{
+	u8 tx[2] = { 0x84, reg };
+	u8 rx[2] = { 0, 0 };
+	struct i2c_msg msgs[2] = {
+		{
+			.addr = IMX362_VCM_I2C_ADDR,
+			.flags = 0,
+			.len = sizeof(tx),
+			.buf = tx,
+		},
+		{
+			.addr = IMX362_VCM_I2C_ADDR,
+			.flags = I2C_M_RD,
+			.len = sizeof(rx),
+			.buf = rx,
+		},
+	};
+	int ret;
+
+	ret = i2c_transfer(imx362->client->adapter, msgs, 2);
+	if (ret != 2)
+		return ret < 0 ? ret : -EIO;
+	*val = ((u16)rx[0] << 8) | rx[1];
+	return 0;
 }
 
 static int imx362_vcm_send_fw(struct imx362 *imx362, const char *name,
@@ -611,7 +647,7 @@ static int imx362_vcm_send_fw(struct imx362 *imx362, const char *name,
 			}
 		}
 	} else {
-		int chunk_max = clamp(vcm_fw_chunk, 1, 10);
+		int chunk_max = clamp(vcm_fw_chunk, 1, 9);
 
 		for (off = 0; off < fw->size; off += chunk_max) {
 			size_t chunk = min_t(size_t, fw->size - off, chunk_max);
@@ -682,13 +718,28 @@ static int imx362_vcm_init_once(struct imx362 *imx362)
 		}
 	}
 
+	bool ois_ok = false;
+
 	if (vcm_init_mode == 0) {
+		u16 ois_sts = 0, fw_ver = 0;
+
 		ret = imx362_vcm_send_fw(imx362, "bu63165.prog", 0x80);
 		if (ret)
 			return ret;
-		ret = imx362_vcm_send_fw(imx362, "bu63165.coeff", 0x88);
-		if (ret)
-			return ret;
+		fsleep(2000);
+		if (!imx362_vcm_mem_read(imx362, 0xf7, &ois_sts))
+			imx362_vcm_mem_read(imx362, 0xf6, &fw_ver);
+		dev_info(imx362->dev,
+			 "BU63165 prog check: OIS_STS=0x%04x (ADJ_OK=%d) FIRMVER=0x%04x\n",
+			 ois_sts, !!(ois_sts & 0x0004), fw_ver);
+		ois_ok = !!(ois_sts & 0x0004);
+		if (ois_ok) {
+			fsleep(2000);
+			ret = imx362_vcm_send_fw(imx362, "bu63165.coeff", 0x88);
+			if (ret)
+				return ret;
+			fsleep(2000);
+		}
 	}
 
 	if (vcm_init_mode <= 2) {
@@ -701,9 +752,25 @@ static int imx362_vcm_init_once(struct imx362 *imx362)
 		if (ret)
 			return ret;
 		fsleep(30000);
+		{
+			u8 tx[2] = { 0x82, 0x05 }, rx[2] = { 0, 0 };
+			struct i2c_msg msgs[2] = {
+				{ .addr = IMX362_VCM_I2C_ADDR, .flags = 0, .len = 2, .buf = tx },
+				{ .addr = IMX362_VCM_I2C_ADDR, .flags = I2C_M_RD, .len = 2, .buf = rx },
+			};
+			int r = i2c_transfer(imx362->client->adapter, msgs, 2);
+			dev_info(imx362->dev, "BU63165 VCOSET1 readback: r=%d rx=%02x %02x\n", r, rx[0], rx[1]);
+		}
+		if (ois_ok) {
+			/* Stock libois_bu63165.so ois_disable / centering: mem 0x7f = 0x0c0c. */
+			ret = imx362_vcm_mem_write(imx362, 0x7f, 0x0c0c);
+			if (ret)
+				return ret;
+			fsleep(2000);
+		}
 	}
 
-	if (vcm_init_mode == 0 && vcm_gyro) {
+	if (ois_ok && vcm_init_mode == 0 && vcm_gyro) {
 		ret = imx362_vcm_peripheral_write(imx362, 0x18, 0x000f);
 		if (ret)
 			return ret;
@@ -716,14 +783,17 @@ static int imx362_vcm_init_once(struct imx362 *imx362)
 		fsleep(30000);
 	}
 
-	if (vcm_init_mode == 0 && vcm_post_init) {
+	if (ois_ok && vcm_init_mode == 0 && vcm_post_init) {
 		u8 cmd[2] = { 0x8c, 0x01 }; /* _cmd_8C_EI */
 
 		ret = imx362_vcm_raw_write(imx362, cmd, sizeof(cmd));
 		if (ret)
 			return ret;
 		fsleep(30000);
-		/* DisableShiftOIS(): per 0x8b=0, per 0xcb=0. */
+		/* DisableShiftOIS(): mem 0x10=0x7fff, per 0x8b=0, per 0xcb=0. */
+		ret = imx362_vcm_mem_write(imx362, 0x10, 0x7fff);
+		if (ret)
+			return ret;
 		ret = imx362_vcm_peripheral_write(imx362, 0x8b, 0x0000);
 		if (ret)
 			return ret;
@@ -774,6 +844,7 @@ static int imx362_vcm_init(struct imx362 *imx362)
 			 attempt + 1, ret);
 	}
 
+	imx362_vcm_power_cycle(imx362);
 	return ret;
 }
 
@@ -783,8 +854,19 @@ static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos)
 
 	pos = clamp(pos, IMX362_VCM_FOCUS_MIN, IMX362_VCM_FOCUS_MAX);
 	dev_info_ratelimited(imx362->dev, "VCM focus -> %u\n", pos);
-	if (vcm_dac_mode == 1) {
-		/* Stock QCOM packs consecutive F2/F3 into one F2 hi lo write. */
+	if (vcm_dac_mode == 3) {
+		u8 buf[5] = { 0xf0, vcm_f0 & 0xff, vcm_f1 & 0xff,
+			      (pos >> 8) & 0xff, pos & 0xff };
+		return imx362_vcm_raw_write(imx362, buf, sizeof(buf));
+	} else if (vcm_dac_mode == 2) {
+		/* Stock msm_actuator + libactuator_bu63165: F2=LSB, F3=MSB, F1, F0. */
+		ret = imx362_vcm_write8(imx362, 0x00f2, pos & 0xff);
+		if (ret)
+			return ret;
+		ret = imx362_vcm_write8(imx362, 0x00f3, (pos >> 8) & 0xff);
+		if (ret)
+			return ret;
+	} else if (vcm_dac_mode == 1) {
 		u8 buf[3] = { 0xf2, (pos >> 8) & 0xff, pos & 0xff };
 
 		ret = imx362_vcm_raw_write(imx362, buf, sizeof(buf));
@@ -800,7 +882,7 @@ static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos)
 		if (ret)
 			return ret;
 	}
-	/* Stock BU63165 reg table also writes F1 and F0 on every move. */
+	/* Stock BU63165 reg table writes F1 and F0 (0x90) on every move. */
 	ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_HW_DAMP1,
 				vcm_f1 & 0xff);
 	if (ret)
