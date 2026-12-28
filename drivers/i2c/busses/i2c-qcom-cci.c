@@ -183,7 +183,7 @@ static irqreturn_t cci_isr(int irq, void *dev)
 		else
 			cci->master[0].status = -EIO;
 
-		writel(CCI_HALT_REQ_I2C_M0_Q0Q1, cci->base + CCI_HALT_REQ);
+		complete(&cci->master[0].irq_complete);
 		ret = IRQ_HANDLED;
 	}
 
@@ -194,7 +194,7 @@ static irqreturn_t cci_isr(int irq, void *dev)
 		else
 			cci->master[1].status = -EIO;
 
-		writel(CCI_HALT_REQ_I2C_M1_Q0Q1, cci->base + CCI_HALT_REQ);
+		complete(&cci->master[1].irq_complete);
 		ret = IRQ_HANDLED;
 	}
 
@@ -305,6 +305,12 @@ static int cci_run_queue(struct cci *cci, u8 master, u8 queue)
 			master, queue);
 		cci_reset(cci);
 		return -ETIMEDOUT;
+	}
+
+	if (cci->master[master].status < 0) {
+		dev_dbg(cci->dev, "master %d queue %d error %d\n",
+			master, queue, cci->master[master].status);
+		cci_reset(cci);
 	}
 
 	return cci->master[master].status;

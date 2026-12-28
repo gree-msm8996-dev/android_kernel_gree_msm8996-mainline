@@ -1076,6 +1076,29 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	cam0_af_default: cam0-af-default-state {
+		pins = "gpio31", "gpio32";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam1_default: cam1-default-state {
+		mclk-pins {
+			pins = "gpio14";
+			function = "cam_mclk";
+			drive-strength = <4>;
+			bias-disable;
+		};
+
+		pwr-pins {
+			pins = "gpio29", "gpio2", "gpio16";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-disable;
+		};
+	};
 };
 
 / {
@@ -1090,6 +1113,26 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam0_vana_default>;
 	};
+
+	cam_front_vdig: regulator-cam-front-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_vdig_1p05";
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
+	cam_front_vio: regulator-cam-front-vio {
+		compatible = "regulator-fixed";
+		regulator-name = "cam_front_vio_1p8";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		gpio = <&tlmm 16 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
 };
 
 &camss {
@@ -1097,6 +1140,16 @@
 	status = "okay";
 
 	ports {
+		port@1 {
+			reg = <1>;
+
+			csiphy1_ep: endpoint {
+				clock-lanes = <7>;
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&imx268_ep>;
+			};
+		};
+
 		port@2 {
 			reg = <2>;
 
@@ -1114,7 +1167,7 @@
 };
 
 &cci_i2c0 {
-	clock-frequency = <1000000>;
+	clock-frequency = <400000>;
 
 	camera@10 {
 		compatible = "sony,imx362";
@@ -1130,17 +1183,53 @@
 		vio-supply = <&vreg_lvs1a_1p8>;
 		vana-supply = <&cam_rear_vana>;
 
+		af-pwdm-gpios = <&tlmm 32 GPIO_ACTIVE_HIGH>;
+		vaf-gpios = <&tlmm 31 GPIO_ACTIVE_HIGH>;
+
 		pinctrl-names = "default";
-		pinctrl-0 = <&cam0_default>;
+		pinctrl-0 = <&cam0_default &cam0_af_default>;
 
 		orientation = <1>;
-		rotation = <0>;
+		rotation = <90>;
 
 		port {
 			imx362_ep: endpoint {
 				data-lanes = <1 2 3 4>;
 				link-frequencies = /bits/ 64 <573000000 660000000 1026000000>;
 				remote-endpoint = <&csiphy2_ep>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	clock-frequency = <400000>;
+
+	camera@10 {
+		compatible = "sony,imx268";
+		reg = <0x10>;
+
+		clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		assigned-clocks = <&mmcc CAMSS_MCLK1_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 29 GPIO_ACTIVE_HIGH>;
+
+		vdig-supply = <&cam_front_vdig>;
+		vio-supply = <&cam_front_vio>;
+		vana-supply = <&vreg_l17a_2p85>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_default>;
+
+		orientation = <1>;
+		rotation = <90>;
+
+		port {
+			imx268_ep: endpoint {
+				data-lanes = <1 2 3 4>;
+				link-frequencies = /bits/ 64 <303000000>;
+				remote-endpoint = <&csiphy1_ep>;
 			};
 		};
 	};

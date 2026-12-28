@@ -66,6 +66,15 @@
 #define IMX362_MCLK_FREQ		(24 * HZ_PER_MHZ)
 #define IMX362_DATA_LANES		4
 
+/* BU63165 VCM/OIS on CCI master 0, 7-bit address 0x0e. */
+#define IMX362_VCM_I2C_ADDR		0x0e
+#define IMX362_VCM_REG_AFEN		0x8205
+#define IMX362_VCM_REG_DAC_MSB		0x00f2
+#define IMX362_VCM_REG_DAC_LSB		0x00f3
+#define IMX362_VCM_FOCUS_MIN		0
+#define IMX362_VCM_FOCUS_MAX		1023
+#define IMX362_VCM_FOCUS_DEFAULT	310
+
 #define IMX362_NATIVE_WIDTH		4032U
 #define IMX362_NATIVE_HEIGHT		3024U
 #define IMX362_PIXEL_ARRAY_LEFT		0U
@@ -427,22 +436,32 @@ static const struct imx362_mode imx362_modes[] = {
 		    imx362_4032x2016_15fps_regs),
 };
 
-/* Indexed by the flip bits of IMX362_REG_ORIENTATION. */
+/*
+ * Indexed by the flip bits of IMX362_REG_ORIENTATION.
+ *
+ * The sensor outputs GRBG (row0 G R, row1 B G) at its reset orientation on
+ * this board; the stock register tables do not change 0x0101.  HFLIP and
+ * VFLIP swap the Bayer columns and rows respectively, so report the actual
+ * pattern to userspace for every flip combination.
+ */
 static const u32 imx362_mbus_codes[] = {
-	MEDIA_BUS_FMT_SRGGB10_1X10,
 	MEDIA_BUS_FMT_SGRBG10_1X10,
-	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
 	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
 };
 
 struct imx362 {
 	struct device *dev;
+	struct i2c_client *client;
 	struct v4l2_subdev sd;
 	struct media_pad pad;
 	struct regmap *regmap;
 
 	struct clk *mclk;
 	struct gpio_desc *reset_gpio;
+	struct gpio_desc *af_pwdm_gpio;
+	struct gpio_desc *vaf_gpio;
 	struct regulator_bulk_data supplies[ARRAY_SIZE(imx362_supply_names)];
 
 	struct v4l2_ctrl_handler ctrl_handler;
@@ -453,8 +472,11 @@ struct imx362 {
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
+	struct v4l2_ctrl *focus;
 
 	const struct imx362_mode *cur_mode;
+	bool vcm_initialized;
+	bool vcm_failed;
 };
 
 static inline struct imx362 *to_imx362(struct v4l2_subdev *sd)
@@ -491,6 +513,94 @@ static int imx362_write_digital_gain(struct imx362 *imx362, u32 val)
 	cci_write(imx362->regmap, IMX362_REG_DGAIN_GB, val, &ret);
 
 	return ret;
+}
+
+static int imx362_vcm_write(struct imx362 *imx362, u16 reg, u16 val)
+{
+	u8 buf[4] = {
+		reg >> 8, reg & 0xff,
+		val >> 8, val & 0xff,
+	};
+	struct i2c_msg msg = {
+		.addr = IMX362_VCM_I2C_ADDR,
+		.flags = 0,
+		.len = sizeof(buf),
+		.buf = buf,
+	};
+	int ret;
+
+	ret = i2c_transfer(imx362->client->adapter, &msg, 1);
+	if (ret != 1) {
+		dev_err_ratelimited(imx362->dev,
+				    "VCM write 0x%04x=0x%04x failed: %d\n",
+				    reg, val, ret < 0 ? ret : -EIO);
+		return ret < 0 ? ret : -EIO;
+	}
+	return 0;
+}
+
+static int imx362_vcm_write8(struct imx362 *imx362, u16 reg, u8 val)
+{
+	u8 buf[3] = { reg >> 8, reg & 0xff, val };
+	struct i2c_msg msg = {
+		.addr = IMX362_VCM_I2C_ADDR,
+		.flags = 0,
+		.len = sizeof(buf),
+		.buf = buf,
+	};
+	int ret;
+
+	ret = i2c_transfer(imx362->client->adapter, &msg, 1);
+	if (ret != 1) {
+		dev_err_ratelimited(imx362->dev,
+				    "VCM byte write 0x%04x=0x%02x failed: %d\n",
+				    reg, val, ret < 0 ? ret : -EIO);
+		return ret < 0 ? ret : -EIO;
+	}
+	return 0;
+}
+
+static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos);
+
+static int imx362_vcm_init(struct imx362 *imx362)
+{
+	int ret;
+
+	ret = imx362_vcm_write(imx362, 0x8205, 0x0c00);
+	if (ret)
+		return ret;
+	fsleep(1000);
+	ret = imx362_vcm_write(imx362, 0x8205, 0x0d00);
+	if (ret)
+		return ret;
+	fsleep(1000);
+	ret = imx362_vcm_write(imx362, 0x8230, 0xe801);
+	if (ret)
+		return ret;
+	ret = imx362_vcm_write(imx362, 0x8231, 0xad01);
+	if (ret)
+		return ret;
+
+	ret = imx362_vcm_set_focus(imx362, IMX362_VCM_FOCUS_DEFAULT);
+	if (!ret) {
+		imx362->vcm_initialized = true;
+		dev_info(imx362->dev, "BU63165 VCM initialised\n");
+	}
+
+	return ret;
+}
+
+static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos)
+{
+	int ret;
+
+	pos = clamp(pos, IMX362_VCM_FOCUS_MIN, IMX362_VCM_FOCUS_MAX);
+	ret = imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_MSB,
+				(pos >> 8) & 0xff);
+	if (ret)
+		return ret;
+	return imx362_vcm_write8(imx362, IMX362_VCM_REG_DAC_LSB,
+				 pos & 0xff);
 }
 
 static int imx362_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -543,6 +653,23 @@ static int imx362_set_ctrl(struct v4l2_ctrl *ctrl)
 			  (imx362->hflip->val ? IMX362_ORIENTATION_HFLIP : 0) |
 			  (imx362->vflip->val ? IMX362_ORIENTATION_VFLIP : 0),
 			  &ret);
+		break;
+	case V4L2_CID_FOCUS_ABSOLUTE:
+		/*
+		 * BU63165 failures must never abort streaming: the sensor and
+		 * VCM share CCI master 0, and a broken VCM bus should leave the
+		 * camera usable with fixed focus instead.
+		 */
+		if (imx362->vcm_failed || !imx362->vcm_initialized)
+			break;
+		ret = imx362_vcm_set_focus(imx362, ctrl->val);
+		if (ret) {
+			dev_warn(imx362->dev, "BU63165 focus write failed: %d\n",
+				 ret);
+			imx362->vcm_initialized = false;
+			imx362->vcm_failed = true;
+			ret = 0;
+		}
 		break;
 	default:
 		ret = -EINVAL;
@@ -616,6 +743,11 @@ static int imx362_init_controls(struct imx362 *imx362)
 	imx362->vflip = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
 	if (imx362->vflip)
 		imx362->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+
+	imx362->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
+					  IMX362_VCM_FOCUS_MIN,
+					  IMX362_VCM_FOCUS_MAX, 1,
+					  IMX362_VCM_FOCUS_DEFAULT);
 
 	v4l2_ctrl_new_fwnode_properties(hdl, ops, &props);
 
@@ -898,6 +1030,18 @@ static int imx362_power_on(struct device *dev)
 
 	fsleep(5000);
 
+	gpiod_set_value_cansleep(imx362->af_pwdm_gpio, 1);
+	gpiod_set_value_cansleep(imx362->vaf_gpio, 1);
+	fsleep(3000);
+
+	/*
+	 * The BU63165 VCM/OIS shares CCI master 0 with the sensor.  Its
+	 * register protocol still needs bring-up; do not touch it here or a
+	 * hung VCM transfer would also break the sensor's chip-id probe.
+	 */
+	imx362->vcm_initialized = false;
+	imx362->vcm_failed = true;
+
 	return 0;
 
 err_reset:
@@ -914,6 +1058,11 @@ static int imx362_power_off(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct imx362 *imx362 = to_imx362(sd);
 	unsigned int i;
+
+	imx362->vcm_initialized = false;
+	imx362->vcm_failed = true;
+	gpiod_set_value_cansleep(imx362->af_pwdm_gpio, 0);
+	gpiod_set_value_cansleep(imx362->vaf_gpio, 0);
 
 	clk_disable_unprepare(imx362->mclk);
 	gpiod_set_value_cansleep(imx362->reset_gpio, 1);
@@ -993,6 +1142,7 @@ static int imx362_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	imx362->dev = dev;
+	imx362->client = client;
 	imx362->cur_mode = &imx362_modes[0];
 	v4l2_i2c_subdev_init(&imx362->sd, client, &imx362_subdev_ops);
 
@@ -1021,6 +1171,18 @@ static int imx362_probe(struct i2c_client *client)
 	if (IS_ERR(imx362->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(imx362->reset_gpio),
 				     "failed to get the reset GPIO\n");
+
+	imx362->af_pwdm_gpio = devm_gpiod_get_optional(dev, "af-pwdm",
+						      GPIOD_OUT_LOW);
+	if (IS_ERR(imx362->af_pwdm_gpio))
+		return dev_err_probe(dev, PTR_ERR(imx362->af_pwdm_gpio),
+				     "failed to get the AF power GPIO\n");
+
+	imx362->vaf_gpio = devm_gpiod_get_optional(dev, "vaf",
+						   GPIOD_OUT_LOW);
+	if (IS_ERR(imx362->vaf_gpio))
+		return dev_err_probe(dev, PTR_ERR(imx362->vaf_gpio),
+				     "failed to get the VAF GPIO\n");
 
 	for (i = 0; i < ARRAY_SIZE(imx362->supplies); i++)
 		imx362->supplies[i].supply = imx362_supply_names[i];
