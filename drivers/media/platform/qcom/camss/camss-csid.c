@@ -558,7 +558,8 @@ static int csid_set_clock_rates(struct csid_device *csid)
 		    !strcmp(clock->name, "csi1") ||
 		    !strcmp(clock->name, "csi2") ||
 		    !strcmp(clock->name, "csi3")) {
-			u64 min_rate = link_freq / 4;
+			u64 raw_rate = link_freq / 4;
+			u64 min_rate = raw_rate;
 			long rate;
 
 			camss_add_clock_margin(&min_rate);
@@ -568,9 +569,13 @@ static int csid_set_clock_rates(struct csid_device *csid)
 					break;
 
 			if (j == clock->nfreqs) {
-				dev_err(dev,
-					"Pixel clock is too high for CSID\n");
-				return -EINVAL;
+				if (clock->nfreqs > 0 && raw_rate <= clock->freq[clock->nfreqs - 1]) {
+					j = clock->nfreqs - 1;
+				} else {
+					dev_err(dev,
+						"Pixel clock is too high for CSID\n");
+					return -EINVAL;
+				}
 			}
 
 			/* if sensor pixel clock is not available */

@@ -153,7 +153,8 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 		struct camss_clock *clock = &csiphy->clock[i];
 
 		if (csiphy->rate_set[i]) {
-			u64 min_rate = link_freq / 4;
+			u64 raw_rate = link_freq / 4;
+			u64 min_rate = raw_rate;
 			long round_rate;
 
 			camss_add_clock_margin(&min_rate);
@@ -163,9 +164,13 @@ static int csiphy_set_clock_rates(struct csiphy_device *csiphy)
 					break;
 
 			if (j == clock->nfreqs) {
-				dev_err(dev,
-					"Pixel clock is too high for CSIPHY\n");
-				return -EINVAL;
+				if (clock->nfreqs > 0 && raw_rate <= clock->freq[clock->nfreqs - 1]) {
+					j = clock->nfreqs - 1;
+				} else {
+					dev_err(dev,
+						"Pixel clock is too high for CSIPHY\n");
+					return -EINVAL;
+				}
 			}
 
 			/* if sensor pixel clock is not available */
