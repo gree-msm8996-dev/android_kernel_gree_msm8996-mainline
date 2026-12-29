@@ -1338,3 +1338,91 @@
 		output-low;
 	};
 };
+
+/* G0345D NFC (NXP PN548 on BLSP2 QUP2 @ 0x28) and Raon IR blaster @ 0x50. */
+&tlmm {
+	raon_remote_default: raon-remote-default-state {
+		pins = "gpio126", "gpio50", "gpio11";
+		function = "gpio";
+		drive-strength = <8>;
+		bias-pull-up;
+	};
+
+	nfc_int_active: nfc-int-active-state {
+		pins = "gpio9";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	nfc_disable_active: nfc-disable-active-state {
+		pins = "gpio12";
+		function = "gpio";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+};
+
+&pm8994_gpios {
+	nfc_firm_default: nfc-firm-state {
+		pins = "gpio7";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-disable;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+
+	nfc_clkreq_default: nfc-clkreq-state {
+		pins = "gpio10";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		bias-pull-down;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+
+	nfc_ese_default: nfc-ese-state {
+		pins = "gpio12";
+		function = PMIC_GPIO_FUNC_NORMAL;
+		output-low;
+		bias-disable;
+		power-source = <PM8994_GPIO_S4>;
+		qcom,drive-strength = <PMIC_GPIO_STRENGTH_LOW>;
+	};
+};
+
+&blsp2_i2c2 {
+	clock-frequency = <400000>;
+	/* Raon IR frames exceed the BLSP FIFO; use QUP FIFO/block mode. */
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	status = "okay";
+
+	raon_remote_ctrl@50 {
+		compatible = "raon,remote-ctrl";
+		reg = <0x50>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&raon_remote_default>;
+		en-gpios = <&tlmm 50 GPIO_ACTIVE_HIGH>;
+		init-gpios = <&tlmm 126 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
+	};
+
+	nq@28 {
+		compatible = "qcom,nq-nci";
+		reg = <0x28>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <9 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "nfc_irq";
+		ven-gpios = <&tlmm 12 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 9 GPIO_ACTIVE_HIGH>;
+		firm-gpios = <&pm8994_gpios 7 GPIO_ACTIVE_HIGH>;
+		clkreq-gpios = <&pm8994_gpios 10 GPIO_ACTIVE_HIGH>;
+		esepwr-gpios = <&pm8994_gpios 12 GPIO_ACTIVE_HIGH>;
+		qcom,clk-src = "BBCLK2";
+		clocks = <&rpmcc RPM_SMD_BB_CLK2_PIN>;
+		clock-names = "ref_clk";
+		pinctrl-names = "default";
+		pinctrl-0 = <&nfc_int_active &nfc_disable_active
+			     &nfc_firm_default &nfc_clkreq_default &nfc_ese_default>;
+	};
+};
