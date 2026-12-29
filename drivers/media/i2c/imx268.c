@@ -208,10 +208,10 @@ static const struct imx268_mode imx268_modes[] = {
  * pattern to userspace for every flip combination.
  */
 static const u32 imx268_mbus_codes[] = {
-	MEDIA_BUS_FMT_SGRBG10_1X10,
 	MEDIA_BUS_FMT_SRGGB10_1X10,
-	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
 	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SBGGR10_1X10,
 };
 
 struct imx268 {
