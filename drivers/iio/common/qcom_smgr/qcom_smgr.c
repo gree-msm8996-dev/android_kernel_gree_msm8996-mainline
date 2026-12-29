@@ -374,12 +374,21 @@ static const struct iio_buffer_setup_ops qcom_smgr_buffer_ops = {
 	.predisable = &qcom_smgr_sensor_predisable
 };
 
-/* SMGR reports values for 3-axis sensors in north-east-down coordinates */
+/*
+ * SMGR reports values for 3-axis sensors in north-east-down coordinates.
+ * Convert NED to Android's device frame (x right, y up, z out of screen)
+ * with a proper right-handed rotation (det = +1): Android x = +raw y,
+ * Android y = +raw x, Android z = -raw z.
+ *
+ * The previous matrix (0 -1 0 / -1 0 0 / 0 0 1) was a reflection
+ * (det = -1); on G0345D it made gravity point down the screen while the
+ * phone was upright and mirrored the compass/orientation output.
+ */
 static const struct iio_mount_matrix qcom_smgr_iio_mount_matrix = {
 	.rotation = {
-		"0", "-1", "0",
-		"-1", "0", "0",
-		"0", "0", "1"
+		"0", "1", "0",
+		"1", "0", "0",
+		"0", "0", "-1"
 	}
 };
 
