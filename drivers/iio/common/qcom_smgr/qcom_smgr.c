@@ -265,7 +265,7 @@ static void qcom_smgr_buffering_report_handler(struct qmi_handle *hdl,
 	const struct sns_smgr_buffering_report_ind *ind = data;
 	struct qcom_smgr_sensor *sensor = NULL;
 	struct qcom_smgr_iio_priv *priv = NULL;
-	struct qcom_smgr_iio_data iio_data;
+	struct qcom_smgr_iio_data iio_data = {};
 	struct iio_dev *iio_dev = NULL;
 	int temp;
 	u8 i, j;
@@ -338,7 +338,8 @@ found:
 		iio_data.values[0] = cpu_to_le32(temp);
 	}
 
-	iio_push_to_buffers(iio_dev, &iio_data);
+	iio_push_to_buffers_with_timestamp(iio_dev, &iio_data,
+						iio_get_time_ns(iio_dev));
 }
 
 static const struct qmi_msg_handler qcom_smgr_msg_handlers[] = {
@@ -670,6 +671,39 @@ static const struct iio_chan_spec qcom_smgr_prox_iio_channels[] = {
 };
 
 /*
+ * Hall effect sensor (ROHM BU52053NVX): qcom_smgr reports a scalar in 16.16
+ * fixed point, with 0/1 representing the two lid states.  IIO has no HALL
+ * channel type, so expose it as IIO_PROXIMITY; its sysfs scale is 1/65536,
+ * matching the stock sensor's resolution and range (0..1).  The IIO device
+ * name still distinguishes it as qcom-smgr-hall-effect.
+ */
+static const struct iio_chan_spec qcom_smgr_hall_iio_channels[] = {
+	{
+		.type = IIO_PROXIMITY,
+		.scan_index = 0,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 32,
+			.storagebits = 32,
+			.endianness = IIO_LE,
+		},
+		.info_mask_separate = BIT(IIO_CHAN_INFO_SCALE) |
+				      BIT(IIO_CHAN_INFO_SAMP_FREQ)
+	},
+	{
+		.type = IIO_TIMESTAMP,
+		.channel = -1,
+		.scan_index = 3,
+		.scan_type = {
+			.sign = 'u',
+			.realbits = 32,
+			.storagebits = 64,
+			.endianness = IIO_LE,
+		},
+	},
+};
+
+/*
  * Ambient light (the secondary data type of a proximity/light sensor) in lux,
  * as in_intensity_both like other ambient light sensors, so that
  * iio-sensor-proxy can use it.
@@ -743,7 +777,7 @@ static const struct iio_chan_spec *const qcom_smgr_sensor_type_iio_channels[] = 
 	[SNS_SMGR_SENSOR_TYPE_MAG] = qcom_smgr_mag_iio_channels,
 	[SNS_SMGR_SENSOR_TYPE_PROX_LIGHT] = qcom_smgr_prox_iio_channels,
 	[SNS_SMGR_SENSOR_TYPE_PRESSURE] = qcom_smgr_pressure_iio_channels,
-	[SNS_SMGR_SENSOR_TYPE_HALL_EFFECT] = NULL /* Unsupported */
+	[SNS_SMGR_SENSOR_TYPE_HALL_EFFECT] = qcom_smgr_hall_iio_channels,
 };
 
 static const size_t qcom_smgr_sensor_type_num_channels[] = {
@@ -751,7 +785,8 @@ static const size_t qcom_smgr_sensor_type_num_channels[] = {
 	[SNS_SMGR_SENSOR_TYPE_GYRO] = ARRAY_SIZE(qcom_smgr_gyro_iio_channels),
 	[SNS_SMGR_SENSOR_TYPE_MAG] = ARRAY_SIZE(qcom_smgr_mag_iio_channels),
 	[SNS_SMGR_SENSOR_TYPE_PROX_LIGHT] = ARRAY_SIZE(qcom_smgr_prox_iio_channels),
-	[SNS_SMGR_SENSOR_TYPE_PRESSURE] = ARRAY_SIZE(qcom_smgr_pressure_iio_channels)
+	[SNS_SMGR_SENSOR_TYPE_PRESSURE] = ARRAY_SIZE(qcom_smgr_pressure_iio_channels),
+	[SNS_SMGR_SENSOR_TYPE_HALL_EFFECT] = ARRAY_SIZE(qcom_smgr_hall_iio_channels)
 };
 
 static int qcom_smgr_register_sensor(struct qcom_smgr *smgr,
