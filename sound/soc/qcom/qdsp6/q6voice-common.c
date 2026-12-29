@@ -8,6 +8,8 @@
 #include "q6voice-common.h"
 
 #define APRV2_IBASIC_CMD_DESTROY_SESSION	0x0001003C
+#define VSS_IMEMORY_CMD_MAP_PHYSICAL		0x00011334
+#define VSS_IMEMORY_RSP_MAP			0x00011336
 
 #define TIMEOUT_MS	300
 
@@ -167,11 +169,68 @@ static void q6voice_session_callback(struct q6voice_session *s,
 	struct aprv2_ibasic_rsp_result_t *result = data->payload;
 	unsigned long flags;
 
+	if (data->hdr.opcode == VSS_IMEMORY_RSP_MAP) {
+		u32 handle = 0, w1 = 0, w2 = 0;
+
+		if (data->payload_size >= sizeof(handle))
+			handle = *(u32 *)data->payload;
+		if (data->payload_size >= 8)
+			w1 = ((u32 *)data->payload)[1];
+		if (data->payload_size >= 12)
+			w2 = ((u32 *)data->payload)[2];
+
+		dev_info(s->dev, "map rsp: src=%#x dst=%#x token=%#x payload=%u words=%#x/%#x/%#x\n",
+			 data->hdr.src_port, data->hdr.dest_port,
+			 data->hdr.token, data->payload_size,
+			 handle, w1, w2);
+
+		spin_lock_irqsave(&s->lock, flags);
+		if (s->expected_opcode != VSS_IMEMORY_CMD_MAP_PHYSICAL) {
+			spin_unlock_irqrestore(&s->lock, flags);
+			dev_warn(s->dev, "unexpected map reply (expected %#x)\n",
+				 s->expected_opcode);
+			return;
+		}
+		if (handle) {
+			s->map_handle = handle;
+			s->result = 0;
+			s->expected_opcode = 0;
+			wake_up(&s->wait);
+		}
+		spin_unlock_irqrestore(&s->lock, flags);
+		return;
+	}
+
+	if (data->hdr.opcode == 0x00011379) { /* VSS_IVERSION_RSP_GET */
+		char ver[32];
+		int n = data->payload_size;
+
+		if (n > 31)
+			n = 31;
+		memset(ver, 0, sizeof(ver));
+		if (n > 0)
+			memcpy(ver, data->payload, n);
+		dev_info(s->dev, "CVD version: %s\n", ver);
+
+		spin_lock_irqsave(&s->lock, flags);
+		if (s->expected_opcode == 0x00011378) {
+			s->result = 0;
+			s->expected_opcode = 0;
+			wake_up(&s->wait);
+		}
+		spin_unlock_irqrestore(&s->lock, flags);
+		return;
+	}
+
 	if (data->hdr.opcode != APR_BASIC_RSP_RESULT)
 		return; /* Not handled here */
 
 	dev_dbg(s->dev, "basic result: opcode %#x, status: %#x\n",
 		result->opcode, result->status);
+
+	dev_info(s->dev, "basic rsp: src=%#x dst=%#x opcode=%#x status=%#x expected=%#x\n",
+		 data->hdr.src_port, data->hdr.dest_port,
+		 result->opcode, result->status, s->expected_opcode);
 
 	spin_lock_irqsave(&s->lock, flags);
 	if (result->opcode != s->expected_opcode) {
@@ -266,6 +325,81 @@ int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(q6voice_common_send);
+
+int q6voice_common_send_map(struct q6voice_session *s, struct apr_hdr *hdr,
+			    u32 *map_handle)
+{
+	unsigned long flags;
+	int ret;
+
+	hdr->hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+				       APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	hdr->src_port = s->port;
+	hdr->dest_port = s->handle;
+	hdr->token = 0;
+
+	spin_lock_irqsave(&s->lock, flags);
+	s->expected_opcode = hdr->opcode;
+	s->result = 0;
+	s->map_handle = 0;
+	spin_unlock_irqrestore(&s->lock, flags);
+
+	ret = apr_send_pkt(s->svc->adev, (struct apr_pkt *)hdr);
+	if (ret < 0)
+		return ret;
+
+	ret = wait_event_timeout(s->wait, (s->expected_opcode == 0),
+				 msecs_to_jiffies(TIMEOUT_MS));
+	if (!ret) {
+		s->expected_opcode = 0;
+		return -ETIMEDOUT;
+	}
+
+	if (s->result > 0) {
+		dev_err(s->dev, "map command %#x failed with error %d\n",
+			hdr->opcode, s->result);
+		return -EIO;
+	}
+
+	*map_handle = s->map_handle;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_common_send_map);
+
+int q6voice_common_get_version(struct q6voice_session *s)
+{
+	struct apr_hdr cmd;
+	unsigned long flags;
+	int ret;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+				       APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
+	cmd.pkt_size = APR_HDR_SIZE;
+	cmd.opcode = 0x00011378; /* VSS_IVERSION_CMD_GET */
+	cmd.src_port = s->port;
+	cmd.dest_port = 0;
+
+	spin_lock_irqsave(&s->lock, flags);
+	s->expected_opcode = cmd.opcode;
+	s->result = 0;
+	spin_unlock_irqrestore(&s->lock, flags);
+
+	ret = apr_send_pkt(s->svc->adev, (struct apr_pkt *)&cmd);
+	if (ret < 0)
+		return ret;
+
+	ret = wait_event_timeout(s->wait, (s->expected_opcode == 0),
+				 msecs_to_jiffies(TIMEOUT_MS));
+	if (!ret) {
+		spin_lock_irqsave(&s->lock, flags);
+		s->expected_opcode = 0;
+		spin_unlock_irqrestore(&s->lock, flags);
+		return -ETIMEDOUT;
+	}
+	return s->result ? -EIO : 0;
+}
+EXPORT_SYMBOL_GPL(q6voice_common_get_version);
 
 MODULE_AUTHOR("Stephan Gerhold <stephan@gerhold.net>");
 MODULE_DESCRIPTION("Q6Voice common session management");

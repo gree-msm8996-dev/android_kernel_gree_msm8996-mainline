@@ -3,15 +3,93 @@
 // Copyright (c) 2020, Stephan Gerhold
 
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <dt-bindings/sound/qcom,q6afe.h>
 #include "q6afe.h"
 #include "q6cvp.h"
 #include "q6cvs.h"
 #include "q6mvm.h"
 #include "q6voice-common.h"
+#include "q6voice-cal-data.h"
+
+/* Stock G0345D ADSP voice calibration (extracted from ACDB). */
+#define Q6VOICE_DSP_SID		1
+#define VSS_IMEMORY_CMD_MAP_PHYSICAL			0x00011334
+#define VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA	0x0001307D
+#define VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA	0x00013079
+#define VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307B
+#define VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011369
+#define VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG		0x00011371
+#define VSS_IVOCPROC_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011373
+#define VSS_IVOCPROC_CMD_REGISTER_VOL_CALIBRATION_DATA	0x00011374
+#define Q6VOICE_MAX_COL_INFO_SIZE	324
+
+enum q6voice_cal_type {
+	Q6VOICE_CAL_CVS = 0,
+	Q6VOICE_CAL_STATIC,
+	Q6VOICE_CAL_DYNAMIC,
+	Q6VOICE_CAL_DEVCFG,
+	Q6VOICE_CAL_COUNT
+};
+
+struct q6voice_cal_block {
+	void *cpu;
+	dma_addr_t dma_addr;
+	dma_addr_t phys;
+	size_t size;
+	u32 mem_handle;
+};
+
+struct q6voice_cal_profile {
+	struct q6voice_cal_block blocks[Q6VOICE_CAL_COUNT];
+};
+
+struct vss_imemory_table_descriptor {
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
+
+struct vss_imemory_block {
+	u64 mem_address;
+	u32 mem_size;
+} __packed;
+
+struct vss_imemory_table {
+	struct vss_imemory_table_descriptor next_table_descriptor;
+	struct vss_imemory_block block;
+} __packed;
+
+struct vss_imemory_cmd_map_physical {
+	struct apr_hdr hdr;
+	struct vss_imemory_table_descriptor table_descriptor;
+	bool is_cached;
+	u16 cache_line_size;
+	u32 access_mask;
+	u32 page_align;
+	u8 min_data_width;
+	u8 max_data_width;
+} __packed;
+
+struct q6voice_cal_col_reg {
+	u32 cal_mem_handle;
+	u32 cal_mem_address_lsw;
+	u32 cal_mem_address_msw;
+	u32 cal_mem_size;
+	u8 column_info[Q6VOICE_MAX_COL_INFO_SIZE];
+} __packed;
+
+struct q6voice_cal_devcfg_reg {
+	u32 mem_handle;
+	u32 mem_address_lsw;
+	u32 mem_address_msw;
+	u32 mem_size;
+} __packed;
 
 struct q6voice_path_runtime {
 	struct q6voice_session *sessions[Q6VOICE_SERVICE_COUNT];
@@ -31,12 +109,310 @@ struct q6voice_path {
 struct q6voice {
 	struct device *dev;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
+
+	/* Calibration buffers mapped into the ADSP over the MVM session. */
+	struct q6voice_cal_profile cal_profiles[2]; /* handset, speaker */
+	void *cal_table;
+	dma_addr_t cal_table_dma;
+	dma_addr_t cal_table_phys;
+	/* Keeps all calibration IOVAs safely below the 4 GiB boundary. */
+	void *cal_guard;
+	dma_addr_t cal_guard_dma;
 };
+
+
+static dma_addr_t q6voice_dsp_phys(dma_addr_t dma_addr)
+{
+	return dma_addr | ((dma_addr_t)Q6VOICE_DSP_SID << 32);
+}
+
+static int q6voice_cal_block_init(struct device *dev,
+				  struct q6voice_cal_block *b,
+				  const u8 *data, size_t size)
+{
+	size_t alloc_size = PAGE_ALIGN(size);
+
+	b->cpu = dma_alloc_coherent(dev, alloc_size, &b->dma_addr, GFP_KERNEL);
+	if (!b->cpu) {
+		dev_err(dev, "failed to allocate voice calibration memory (%zu)\n",
+			size);
+		return -ENOMEM;
+	}
+	memcpy(b->cpu, data, size);
+	b->phys = q6voice_dsp_phys(b->dma_addr);
+	b->size = size;
+	b->mem_handle = 0;
+	return 0;
+}
+
+static void q6voice_cal_block_free(struct device *dev,
+				   struct q6voice_cal_block *b)
+{
+	if (b->cpu) {
+		dma_free_coherent(dev, PAGE_ALIGN(b->size), b->cpu, b->dma_addr);
+		b->cpu = NULL;
+	}
+}
+
+static int q6voice_cal_profile_init(struct device *dev,
+				    struct q6voice_cal_profile *profile,
+				    const u8 *cvs_data, size_t cvs_size,
+				    const u8 *static_data, size_t static_size,
+				    const u8 *dynamic_data, size_t dynamic_size,
+				    const u8 *devcfg_data, size_t devcfg_size)
+{
+	int ret;
+
+	ret = q6voice_cal_block_init(dev, &profile->blocks[Q6VOICE_CAL_CVS],
+				     cvs_data, cvs_size);
+	if (ret)
+		return ret;
+	ret = q6voice_cal_block_init(dev, &profile->blocks[Q6VOICE_CAL_STATIC],
+				     static_data, static_size);
+	if (ret)
+		goto err_cvs;
+	ret = q6voice_cal_block_init(dev, &profile->blocks[Q6VOICE_CAL_DYNAMIC],
+				     dynamic_data, dynamic_size);
+	if (ret)
+		goto err_static;
+	ret = q6voice_cal_block_init(dev, &profile->blocks[Q6VOICE_CAL_DEVCFG],
+				     devcfg_data, devcfg_size);
+	if (ret)
+		goto err_dynamic;
+	return 0;
+
+err_dynamic:
+	q6voice_cal_block_free(dev, &profile->blocks[Q6VOICE_CAL_DYNAMIC]);
+err_static:
+	q6voice_cal_block_free(dev, &profile->blocks[Q6VOICE_CAL_STATIC]);
+err_cvs:
+	q6voice_cal_block_free(dev, &profile->blocks[Q6VOICE_CAL_CVS]);
+	return ret;
+}
+
+static void q6voice_cal_profile_free(struct device *dev,
+				     struct q6voice_cal_profile *profile)
+{
+	int i;
+
+	for (i = 0; i < Q6VOICE_CAL_COUNT; i++)
+		q6voice_cal_block_free(dev, &profile->blocks[i]);
+}
+
+#define Q6VOICE_CAL_GUARD_SIZE		SZ_64K
+
+static int q6voice_cal_init(struct q6voice *v)
+{
+	int ret;
+
+	/* The LPASS SMMU allocates IOVAs top-down from 4 GiB. A block that
+	 * ends exactly at 4 GiB (0xfffff000..0x100000000) is rejected by the
+	 * ADSP MAP_PHYSICAL command with ADSP_EFAILED, so reserve the top
+	 * 64 KiB first. */
+	v->cal_guard = dma_alloc_coherent(v->dev, Q6VOICE_CAL_GUARD_SIZE,
+					  &v->cal_guard_dma, GFP_KERNEL);
+	if (!v->cal_guard) {
+		dev_err(v->dev, "failed to allocate voice calibration guard\n");
+		return -ENOMEM;
+	}
+
+	ret = q6voice_cal_profile_init(v->dev, &v->cal_profiles[0],
+				       q6voice_cal_cvs_static,
+				       sizeof(q6voice_cal_cvs_static),
+				       q6voice_cal_hand_static,
+				       sizeof(q6voice_cal_hand_static),
+				       q6voice_cal_hand_dynamic,
+				       sizeof(q6voice_cal_hand_dynamic),
+				       q6voice_cal_hand_devcfg,
+				       sizeof(q6voice_cal_hand_devcfg));
+	if (ret)
+		goto err_guard;
+
+	ret = q6voice_cal_profile_init(v->dev, &v->cal_profiles[1],
+				       q6voice_cal_cvs_static,
+				       sizeof(q6voice_cal_cvs_static),
+				       q6voice_cal_spk_static,
+				       sizeof(q6voice_cal_spk_static),
+				       q6voice_cal_spk_dynamic,
+				       sizeof(q6voice_cal_spk_dynamic),
+				       q6voice_cal_spk_devcfg,
+				       sizeof(q6voice_cal_spk_devcfg));
+	if (ret) {
+		q6voice_cal_profile_free(v->dev, &v->cal_profiles[0]);
+		goto err_guard;
+	}
+
+	v->cal_table = dma_alloc_coherent(v->dev, PAGE_SIZE,
+					  &v->cal_table_dma, GFP_KERNEL);
+	if (!v->cal_table) {
+		dev_err(v->dev, "failed to allocate voice calibration table\n");
+		q6voice_cal_profile_free(v->dev, &v->cal_profiles[0]);
+		q6voice_cal_profile_free(v->dev, &v->cal_profiles[1]);
+		goto err_guard;
+	}
+	v->cal_table_phys = q6voice_dsp_phys(v->cal_table_dma);
+	return 0;
+
+err_guard:
+	dma_free_coherent(v->dev, Q6VOICE_CAL_GUARD_SIZE, v->cal_guard,
+			  v->cal_guard_dma);
+	v->cal_guard = NULL;
+	return ret;
+}
+
+static void q6voice_cal_free(struct q6voice *v)
+{
+	if (v->cal_table) {
+		dma_free_coherent(v->dev, PAGE_SIZE, v->cal_table,
+				  v->cal_table_dma);
+		v->cal_table = NULL;
+	}
+	q6voice_cal_profile_free(v->dev, &v->cal_profiles[0]);
+	q6voice_cal_profile_free(v->dev, &v->cal_profiles[1]);
+	if (v->cal_guard) {
+		dma_free_coherent(v->dev, Q6VOICE_CAL_GUARD_SIZE,
+				  v->cal_guard, v->cal_guard_dma);
+		v->cal_guard = NULL;
+	}
+}
+
+static int q6voice_map_cal_block(struct q6voice *v,
+				 struct q6voice_session *mvm,
+				 struct q6voice_cal_block *b)
+{
+	struct vss_imemory_cmd_map_physical cmd;
+	struct vss_imemory_table *table = v->cal_table;
+	u32 map_handle = 0;
+	int ret;
+
+	memset(table, 0, sizeof(*table));
+	table->block.mem_address = b->phys;
+	table->block.mem_size = PAGE_ALIGN(b->size);
+	dev_info(v->dev, "map cal block size %u at dma %pad phys %pad table %pad\n",
+		 b->size, &b->dma_addr, &b->phys, &v->cal_table_phys);
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IMEMORY_CMD_MAP_PHYSICAL;
+	cmd.table_descriptor.mem_address_lsw = lower_32_bits(v->cal_table_phys);
+	cmd.table_descriptor.mem_address_msw = upper_32_bits(v->cal_table_phys);
+	cmd.table_descriptor.mem_size = sizeof(*table);
+	cmd.is_cached = true;
+	cmd.cache_line_size = 128;
+	cmd.access_mask = 3;
+	cmd.page_align = PAGE_SIZE;
+	cmd.min_data_width = 8;
+	cmd.max_data_width = 64;
+
+	ret = q6voice_common_send_map(mvm, &cmd.hdr, &map_handle);
+	if (ret) {
+		dev_warn(v->dev, "failed to map calibration memory: %d\n", ret);
+		return ret;
+	}
+	b->mem_handle = map_handle;
+	return 0;
+}
+
+static int q6voice_cvp_register_cal(struct q6voice_session *cvp,
+				    u32 opcode,
+				    struct q6voice_cal_block *b,
+				    const u8 *column_info,
+				    size_t column_size)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct q6voice_cal_col_reg data;
+	} __packed cmd;
+
+	if (column_size > sizeof(cmd.data.column_info))
+		return -EINVAL;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = opcode;
+	cmd.data.cal_mem_handle = b->mem_handle;
+	cmd.data.cal_mem_address_lsw = lower_32_bits(b->phys);
+	cmd.data.cal_mem_address_msw = upper_32_bits(b->phys);
+	cmd.data.cal_mem_size = b->size;
+	if (column_info)
+		memcpy(cmd.data.column_info, column_info, column_size);
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+
+static int q6voice_cvp_register_devcfg(struct q6voice_session *cvp,
+				       struct q6voice_cal_block *b)
+{
+	struct {
+		struct apr_hdr hdr;
+		struct q6voice_cal_devcfg_reg data;
+	} __packed cmd;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.pkt_size = sizeof(cmd);
+	cmd.hdr.opcode = VSS_IVOCPROC_CMD_REGISTER_DEVICE_CONFIG;
+	cmd.data.mem_handle = b->mem_handle;
+	cmd.data.mem_address_lsw = lower_32_bits(b->phys);
+	cmd.data.mem_address_msw = upper_32_bits(b->phys);
+	cmd.data.mem_size = b->size;
+	return q6voice_common_send(cvp, &cmd.hdr);
+}
+
+static void q6voice_register_calibration(struct q6voice *v,
+					 struct q6voice_cal_profile *profile,
+					 struct q6voice_session *mvm,
+					 struct q6voice_session *cvs,
+					 struct q6voice_session *cvp)
+{
+	struct q6voice_cal_block *blocks = profile->blocks;
+	int i, ret;
+
+	for (i = 0; i < Q6VOICE_CAL_COUNT; i++) {
+		/* Like downstream, keep ADSP mappings alive for the lifetime
+		 * of the calibration memory instead of remapping on every
+		 * call session (duplicate maps return ADSP_EFAILED). */
+		if (blocks[i].mem_handle)
+			continue;
+		ret = q6voice_map_cal_block(v, mvm, &blocks[i]);
+		if (ret)
+			return;
+	}
+
+	/* Same order as stock voice_setup_vocproc(). */
+	ret = q6voice_cvp_register_cal(cvs,
+				       VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA,
+				       &blocks[Q6VOICE_CAL_CVS],
+				       q6voice_cal_static_col,
+				       sizeof(q6voice_cal_static_col));
+	if (ret)
+		dev_warn(v->dev, "CVS calibration register failed: %d\n", ret);
+
+	ret = q6voice_cvp_register_devcfg(cvp, &blocks[Q6VOICE_CAL_DEVCFG]);
+	if (ret)
+		dev_warn(v->dev, "CVP device config register failed: %d\n", ret);
+
+	ret = q6voice_cvp_register_cal(cvp,
+				       VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA,
+				       &blocks[Q6VOICE_CAL_STATIC],
+				       q6voice_cal_static_col,
+				       sizeof(q6voice_cal_static_col));
+	if (ret)
+		dev_warn(v->dev, "CVP static calibration register failed: %d\n",
+			 ret);
+
+	ret = q6voice_cvp_register_cal(cvp,
+				       VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA,
+				       &blocks[Q6VOICE_CAL_DYNAMIC],
+				       q6voice_cal_dynamic_col,
+				       sizeof(q6voice_cal_dynamic_col));
+	if (ret)
+		dev_warn(v->dev, "CVP volume calibration register failed: %d\n",
+			 ret);
+}
 
 static int q6voice_path_start(struct q6voice_path *p)
 {
 	struct device *dev = p->v->dev;
-	struct q6voice_session *mvm, *cvp;
+	struct q6voice_session *mvm, *cvs, *cvp;
 	int ret;
 
 	dev_dbg(dev, "start path %d\n", p->type);
@@ -49,27 +425,97 @@ static int q6voice_path_start(struct q6voice_path *p)
 		p->runtime->sessions[Q6VOICE_SERVICE_MVM] = mvm;
 	}
 
+	{
+		int verr = q6voice_common_get_version(mvm);
+		if (verr)
+			dev_warn(dev, "CVD version query failed: %d\n", verr);
+	}
+
+	cvs = p->runtime->sessions[Q6VOICE_SERVICE_CVS];
+	if (!cvs) {
+		cvs = q6cvs_session_create(p->type);
+		if (IS_ERR(cvs))
+			return PTR_ERR(cvs);
+		p->runtime->sessions[Q6VOICE_SERVICE_CVS] = cvs;
+	}
+
+	/*
+	 * Downstream sends the dual control policy after both the MVM and the
+	 * passive CVS sessions exist, and before setting up the CVP. The modem
+	 * needs the matching passive CVS controller attached while the vocproc
+	 * is configured.
+	 */
+	ret = q6mvm_set_dual_control(mvm);
+	if (ret) {
+		dev_err(dev, "failed to set dual control: %d\n", ret);
+		return ret;
+	}
+
 	cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
 	if (!cvp) {
-		cvp = q6cvp_session_create(p->type,
-					   q6afe_get_port_id(p->tx_port),
-					   q6afe_get_port_id(p->rx_port));
+		u16 tx_port = q6afe_get_port_id(p->tx_port);
+		u16 rx_port = q6afe_get_port_id(p->rx_port);
+
+		/* G0345D stock ADSP is CVD 2.x: it requires the V3 CVP session
+		 * plus device channel info, endpoint media format and topology
+		 * commit; V2 alone returns success but never installs a working
+		 * voice topology (call audio stays silent). */
+		cvp = q6cvp_session_create_v3(p->type, tx_port, rx_port);
+		if (!IS_ERR(cvp)) {
+			int err;
+
+			err = q6cvp_set_device(cvp, tx_port, rx_port);
+			if (err)
+				dev_warn(dev, "CVP set device failed: %d\n", err);
+			err = q6cvp_set_dev_channels(cvp, 1, 1);
+			if (err)
+				dev_warn(dev, "CVP set dev channels failed: %d\n", err);
+			/* This ADSP is CVD 2.2 (SET_PARAM_V3 unsupported, V2
+			 * media format rejected), so skip media format params. */
+			err = q6cvp_topology_commit(cvp);
+			if (err)
+				dev_warn(dev, "CVP topology commit failed: %d\n", err);
+			dev_info(dev, "q6voice: CVD V3 session configured tx=%u rx=%u\n",
+				 tx_port, rx_port);
+		} else {
+			dev_warn(dev, "CVP V3 create failed (%ld), falling back to V2\n",
+				 PTR_ERR(cvp));
+			cvp = q6cvp_session_create(p->type, tx_port, rx_port);
+		}
 		if (IS_ERR(cvp))
 			return PTR_ERR(cvp);
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	}
 
+	if (p->rx_port == QUATERNARY_MI2S_RX)
+		q6voice_register_calibration(p->v, &p->v->cal_profiles[1],
+					     mvm, cvs, cvp);
+	else
+		q6voice_register_calibration(p->v, &p->v->cal_profiles[0],
+					     mvm, cvs, cvp);
+
 	ret = q6cvp_enable(cvp, true);
 	if (ret) {
 		dev_err(dev, "failed to enable cvp: %d\n", ret);
-		goto cvp_err;
+		return ret;
 	}
 
 	ret = q6mvm_attach(mvm, cvp, true);
 	if (ret) {
 		dev_err(dev, "failed to attach cvp to mvm: %d\n", ret);
-		goto attach_err;
+		q6cvp_enable(cvp, false);
+		return ret;
 	}
+
+	/* Like downstream, configure RX volume and unmute TX before the
+	 * modem-controlled voice stream is started. */
+	ret = q6cvp_set_rx_volume_step(cvp, 0, 20);
+	if (ret)
+		dev_warn(dev, "q6voice: CVP RX volume step failed: %d\n", ret);
+
+	ret = q6cvs_set_tx_mute(cvs, false);
+	if (ret)
+		dev_warn(dev, "q6voice: CVS TX unmute failed: %d\n", ret);
 
 	ret = q6mvm_start(mvm, true);
 	if (ret) {
@@ -77,13 +523,10 @@ static int q6voice_path_start(struct q6voice_path *p)
 		goto start_err;
 	}
 
-	return ret;
+	return 0;
 
 start_err:
-	q6mvm_start(mvm, false);
-attach_err:
 	q6mvm_attach(mvm, cvp, false);
-cvp_err:
 	q6cvp_enable(cvp, false);
 	return ret;
 }
@@ -95,7 +538,7 @@ int q6voice_start(struct q6voice *v, enum q6voice_path_type path, bool capture)
 
 	mutex_lock(&p->lock);
 	if (!p->runtime) {
-		p->runtime = kzalloc(sizeof(*p), GFP_KERNEL);
+		p->runtime = kzalloc(sizeof(*p->runtime), GFP_KERNEL);
 		if (!p->runtime) {
 			ret = -ENOMEM;
 			goto out;
@@ -206,6 +649,8 @@ static void q6voice_free(void *data)
 		mutex_unlock(&p->lock);
 		mutex_destroy(&p->lock);
 	}
+
+	q6voice_cal_free(v);
 }
 
 struct q6voice *q6voice_create(struct device *dev)
@@ -228,9 +673,15 @@ struct q6voice *q6voice_create(struct device *dev)
 		mutex_init(&p->lock);
 	}
 
-	ret = devm_add_action(dev, q6voice_free, v);
+	ret = q6voice_cal_init(v);
 	if (ret)
 		return ERR_PTR(ret);
+
+	ret = devm_add_action(dev, q6voice_free, v);
+	if (ret) {
+		q6voice_cal_free(v);
+		return ERR_PTR(ret);
+	}
 
 	return v;
 }

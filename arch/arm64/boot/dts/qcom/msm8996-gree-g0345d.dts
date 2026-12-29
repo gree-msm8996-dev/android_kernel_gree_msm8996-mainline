@@ -834,6 +834,12 @@
 	};
 };
 
+/* Voice calibration memory is mapped through the same LPASS SMMU context
+ * (SID 1) used by the q6asm audio buffers. */
+&q6voicedai {
+	iommus = <&lpass_q6_smmu 1>;
+};
+
 &sound {
 	compatible = "qcom,apq8096-sndcard";
 	model = "Gree G0345D";

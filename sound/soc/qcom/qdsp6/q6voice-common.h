@@ -28,6 +28,7 @@ struct q6voice_session {
 	spinlock_t lock;
 	u32 expected_opcode;
 	u32 result;
+	u32 map_handle;
 };
 
 int q6voice_common_probe(struct apr_device *adev, enum q6voice_service_type type);
@@ -35,6 +36,9 @@ void q6voice_common_remove(struct apr_device *adev);
 
 int q6voice_common_callback(struct apr_device *adev, const struct apr_resp_pkt *data);
 int q6voice_common_send(struct q6voice_session *s, struct apr_hdr *hdr);
+int q6voice_common_send_map(struct q6voice_session *s, struct apr_hdr *hdr,
+			    u32 *map_handle);
+int q6voice_common_get_version(struct q6voice_session *s);
 
 struct q6voice_session *q6voice_session_create(enum q6voice_service_type type,
 					       enum q6voice_path_type path,

@@ -2960,6 +2960,53 @@ static void wcd9335_codec_enable_int_port(struct wcd_slim_codec_dai_data *dai,
 	}
 }
 
+static void wcd9335_slim_ifc_config(struct wcd_slim_codec_dai_data *dai,
+				    struct wcd9335_codec *wcd, bool playback)
+{
+	struct wcd9335_slim_ch *ch;
+	u16 payload = 0;
+	int ret;
+
+	if (list_empty(&dai->slim_ch_list))
+		return;
+
+	list_for_each_entry(ch, &dai->slim_ch_list, list)
+		payload |= 1 << ch->shift;
+
+	/*
+	 * q6voice drives the SLIMbus interface directly through the AFE and
+	 * never calls wcd9335_slim_set_hw_params(). Configure the interface
+	 * device ports here when the DAI powers up so voice paths work without
+	 * a preceding media stream.
+	 */
+	list_for_each_entry(ch, &dai->slim_ch_list, list) {
+		if (playback) {
+			ret = regmap_write(wcd->if_regmap,
+				WCD9335_SLIM_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
+				payload);
+			if (!ret)
+				ret = regmap_write(wcd->if_regmap,
+					WCD9335_SLIM_PGD_RX_PORT_CFG(ch->port),
+					WCD9335_SLIM_WATER_MARK_VAL);
+		} else {
+			ret = regmap_write(wcd->if_regmap,
+				WCD9335_SLIM_PGD_TX_PORT_MULTI_CHNL_0(ch->port),
+				payload & 0xFF);
+			if (!ret)
+				ret = regmap_write(wcd->if_regmap,
+					WCD9335_SLIM_PGD_TX_PORT_MULTI_CHNL_1(ch->port),
+					(payload >> 8) & 0xFF);
+			if (!ret)
+				ret = regmap_write(wcd->if_regmap,
+					WCD9335_SLIM_PGD_TX_PORT_CFG(ch->port),
+					WCD9335_SLIM_WATER_MARK_VAL);
+		}
+		if (ret)
+			dev_err(wcd->dev, "failed to configure SLIM port %d: %d\n",
+				ch->port, ret);
+	}
+}
+
 static int wcd9335_codec_enable_slim(struct snd_soc_dapm_widget *w,
 				       struct snd_kcontrol *kc,
 				       int event)
@@ -2971,6 +3018,7 @@ static int wcd9335_codec_enable_slim(struct snd_soc_dapm_widget *w,
 	switch (event) {
 	case SND_SOC_DAPM_POST_PMU:
 		wcd9335_codec_enable_int_port(dai, comp);
+		wcd9335_slim_ifc_config(dai, wcd, w->shift <= AIF4_PB);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		kfree(dai->sconfig.chs);
@@ -4795,6 +4843,23 @@ static int wcd9335_codec_init(struct snd_soc_component *component)
 					wcd9335_codec_reg_init[i].reg,
 					wcd9335_codec_reg_init[i].mask,
 					wcd9335_codec_reg_init[i].val);
+
+	/*
+	 * All mainline DAI links force 48 kHz. Program the interpolator and
+	 * decimator rates once at init so paths powered directly by q6voice
+	 * (which bypasses hw_params) do not use the 8 kHz reset default.
+	 */
+	for (i = 0; i < WCD9335_NUM_INTERPOLATORS; i++) {
+		snd_soc_component_update_bits(component,
+					WCD9335_CDC_RX_PATH_CTL(i),
+					WCD9335_CDC_MIX_PCM_RATE_MASK, 0x4);
+		snd_soc_component_update_bits(component,
+					WCD9335_CDC_RX_PATH_MIX_CTL(i),
+					WCD9335_CDC_MIX_PCM_RATE_MASK, 0x4);
+		snd_soc_component_update_bits(component,
+					WCD9335_CDC_TX_PATH_CTL(i),
+					WCD9335_CDC_TX_PATH_CTL_PCM_RATE_MASK, 0x4);
+	}
 
 	return wcd9335_enable_efuse_sensing(component);
 }

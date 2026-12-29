@@ -412,6 +412,16 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 		dev_err(dev, "failed to enable DSP bypass: %d\n", ret);
 		return ret;
 	}
+
+	/* Mainline I2S links force 48 kHz; avoid the 8 kHz reset default. */
+	ret = regmap_update_bits(regmap, TFA989X_I2SREG,
+				 TFA989X_I2SREG_I2SSR_MSK,
+				 tfa989x_find_sample_rate(48000) <<
+				 TFA989X_I2SREG_I2SSR);
+	if (ret) {
+		dev_err(dev, "failed to set default sample rate: %d\n", ret);
+		return ret;
+	}
 	regcache_cache_bypass(regmap, false);
 
 	return devm_snd_soc_register_component(dev, &tfa989x_component,

@@ -16,12 +16,20 @@ static inline enum q6voice_path_type q6voice_dai_path(struct snd_soc_dai *dai)
 	return dai->id == VOLTE ? Q6VOICE_PATH_VOLTE : Q6VOICE_PATH_VOICE;
 }
 
-static int q6voice_dai_startup(struct snd_pcm_substream *substream,
+static int q6voice_dai_prepare(struct snd_pcm_substream *substream,
 			       struct snd_soc_dai *dai)
 {
 	struct q6voice *v = snd_soc_dai_get_drvdata(dai);
+	int ret;
 
-	return q6voice_start(v, q6voice_dai_path(dai), substream->stream);
+	/*
+	 * Start the voice path at prepare time (like the downstream driver),
+	 * i.e. after the DPCM backends have prepared and started their AFE
+	 * ports. Creating the CVP/CVS sessions at open time leaves them
+	 * attached to AFE ports that do not exist yet.
+	 */
+	ret = q6voice_start(v, q6voice_dai_path(dai), substream->stream);
+	return ret == -EALREADY ? 0 : ret;
 }
 
 static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
@@ -33,7 +41,7 @@ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
 }
 
 static struct snd_soc_dai_ops q6voice_dai_ops = {
-	.startup = q6voice_dai_startup,
+	.prepare = q6voice_dai_prepare,
 	.shutdown = q6voice_dai_shutdown,
 };
 

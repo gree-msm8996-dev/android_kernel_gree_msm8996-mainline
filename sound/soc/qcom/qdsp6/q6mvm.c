@@ -58,7 +58,7 @@ static inline const char *q6mvm_session_name(enum q6voice_path_type path)
 	}
 }
 
-static int q6mvm_set_dual_control(struct q6voice_session *mvm)
+int q6mvm_set_dual_control(struct q6voice_session *mvm)
 {
 	struct vss_imvm_cmd_set_policy_dual_control_cmd cmd;
 
@@ -75,7 +75,6 @@ struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
 	struct vss_imvm_cmd_create_control_session_cmd cmd;
 	struct q6voice_session *mvm;
 	const char *session_name;
-	int ret;
 
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_IMVM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
@@ -88,16 +87,10 @@ struct q6voice_session *q6mvm_session_create(enum q6voice_path_type path)
 	if (IS_ERR(mvm))
 		return mvm;
 
-	ret = q6mvm_set_dual_control(mvm);
-	if (ret) {
-		dev_err(mvm->dev, "failed to set dual control: %d\n", ret);
-		q6voice_session_release(mvm);
-		return ERR_PTR(ret);
-	}
-
 	return mvm;
 }
 EXPORT_SYMBOL_GPL(q6mvm_session_create);
+EXPORT_SYMBOL_GPL(q6mvm_set_dual_control);
 
 int q6mvm_attach(struct q6voice_session *mvm, struct q6voice_session *cvp,
 		 bool state)
