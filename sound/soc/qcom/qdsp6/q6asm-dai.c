@@ -449,6 +449,15 @@ static int q6asm_dai_open(struct snd_soc_component *component,
 
 	stream_id = cpu_dai->driver->id;
 
+	/*
+	 * The AIDL primary input always opens card0/PCM0 capture.  Run that
+	 * capture on MultiMedia2's ASM/routing session so it uses the
+	 * SLIMBUS_0_TX route and can coexist with PCM0 speaker playback.
+	 */
+	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE &&
+	    stream_id == MSM_FRONTEND_DAI_MULTIMEDIA1)
+		stream_id = MSM_FRONTEND_DAI_MULTIMEDIA2;
+
 	pdata = snd_soc_component_get_drvdata(component);
 	if (!pdata) {
 		dev_err(dev, "Drv data not found ..\n");
