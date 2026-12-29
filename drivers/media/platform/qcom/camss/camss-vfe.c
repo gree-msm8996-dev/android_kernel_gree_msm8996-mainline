@@ -11,6 +11,7 @@
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/iommu.h>
+#include <linux/math64.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -962,18 +963,30 @@ static int vfe_set_clock_rates(struct vfe_device *vfe)
 			long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
+				u64 tmp;
 				u8 bpp;
 
 				if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
 				} else {
 					struct vfe_line *l = &vfe->line[j];
+					s64 link_freq;
 
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
 								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
+					tmp = div_u64(pixel_clock[j] * bpp, 64);
+					link_freq = camss_get_link_freq(&l->subdev.entity, bpp, 4);
+					if (link_freq > 0) {
+						/* 4-lane DDR MIPI burst rate (2 * 4 = 8 bits/Hz) over 64-bit RDI bus,
+						 * scaled by /52 (~23% AXI/UB burst headroom):
+						 * 351/369 MHz -> 75 MHz OPP; 573 MHz -> 100 MHz OPP; 660/1026 MHz -> 300 MHz OPP.
+						 */
+						u64 link_rate = div_u64((u64)link_freq * 8, 52);
+
+						if (tmp < link_rate)
+							tmp = link_rate;
+					}
 				}
 
 				if (min_rate < tmp)
@@ -1043,18 +1056,30 @@ static int vfe_check_clock_rates(struct vfe_device *vfe)
 			unsigned long rate;
 
 			for (j = VFE_LINE_RDI0; j < vfe->res->line_num; j++) {
-				u32 tmp;
+				u64 tmp;
 				u8 bpp;
 
 				if (j == VFE_LINE_PIX) {
 					tmp = pixel_clock[j];
 				} else {
 					struct vfe_line *l = &vfe->line[j];
+					s64 link_freq;
 
 					bpp = camss_format_get_bpp(l->formats,
 								   l->nformats,
 								   l->fmt[MSM_VFE_PAD_SINK].code);
-					tmp = pixel_clock[j] * bpp / 64;
+					tmp = div_u64(pixel_clock[j] * bpp, 64);
+					link_freq = camss_get_link_freq(&l->subdev.entity, bpp, 4);
+					if (link_freq > 0) {
+						/* 4-lane DDR MIPI burst rate (2 * 4 = 8 bits/Hz) over 64-bit RDI bus,
+						 * scaled by /52 (~23% AXI/UB burst headroom):
+						 * 351/369 MHz -> 75 MHz OPP; 573 MHz -> 100 MHz OPP; 660/1026 MHz -> 300 MHz OPP.
+						 */
+						u64 link_rate = div_u64((u64)link_freq * 8, 52);
+
+						if (tmp < link_rate)
+							tmp = link_rate;
+					}
 				}
 
 				if (min_rate < tmp)
