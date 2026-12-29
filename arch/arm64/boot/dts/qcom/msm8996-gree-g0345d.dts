@@ -1267,7 +1267,7 @@
 		port {
 			imx268_ep: endpoint {
 				data-lanes = <1 2 3 4>;
-				link-frequencies = /bits/ 64 <303000000>;
+				link-frequencies = /bits/ 64 <303000000 369000000>;
 				remote-endpoint = <&csiphy1_ep>;
 			};
 		};

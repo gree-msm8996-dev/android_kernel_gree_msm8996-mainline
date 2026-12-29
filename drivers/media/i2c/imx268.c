@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Sony IMX268 2 MP front image sensor driver
+ * Sony IMX268 8 MP front image sensor driver
  *
  * The register tables are the ones the stock G0345D Android camera
  * library (libmmcamera_imx268.so) programs for each mode.  The sensor is
@@ -66,19 +66,21 @@
 #define IMX268_MCLK_FREQ		(24 * HZ_PER_MHZ)
 #define IMX268_DATA_LANES		4
 
-#define IMX268_NATIVE_WIDTH		1932U
-#define IMX268_NATIVE_HEIGHT		1096U
+#define IMX268_NATIVE_WIDTH		3872U
+#define IMX268_NATIVE_HEIGHT		2192U
 #define IMX268_PIXEL_ARRAY_LEFT		0U
 #define IMX268_PIXEL_ARRAY_TOP		0U
-#define IMX268_PIXEL_ARRAY_WIDTH	1932U
-#define IMX268_PIXEL_ARRAY_HEIGHT	1096U
+#define IMX268_PIXEL_ARRAY_WIDTH	3872U
+#define IMX268_PIXEL_ARRAY_HEIGHT	2192U
 
 enum {
 	IMX268_LINK_FREQ_303MHZ,
+	IMX268_LINK_FREQ_369MHZ,
 };
 
 static const s64 imx268_link_freq_menu[] = {
 	303000000ULL,
+	369000000ULL,
 };
 
 static const char * const imx268_supply_names[] = {
@@ -88,6 +90,80 @@ static const char * const imx268_supply_names[] = {
 };
 
 /* Mode register tables extracted from stock libmmcamera_imx268.so. */
+/* Verbatim stock Mode 0 (3872x2192, 8.5 MP) from libmmcamera_imx268.so @ 0x3fee4. */
+static const struct cci_reg_sequence imx268_3872x2192_30fps_regs[] = {
+	{ CCI_REG8(0x0112), 0x0a },
+	{ CCI_REG8(0x0113), 0x0a },
+	{ CCI_REG8(0x0114), 0x03 },
+	{ CCI_REG8(0x0301), 0x05 },
+	{ CCI_REG8(0x0303), 0x02 },
+	{ CCI_REG8(0x0305), 0x04 },
+	{ CCI_REG8(0x0306), 0x00 },
+	{ CCI_REG8(0x0307), 0xf6 },
+	{ CCI_REG8(0x0309), 0x0a },
+	{ CCI_REG8(0x030b), 0x02 },
+	{ CCI_REG8(0x030d), 0x00 },
+	{ CCI_REG8(0x030e), 0x00 },
+	{ CCI_REG8(0x030f), 0x00 },
+	{ CCI_REG8(0x0310), 0x00 },
+	{ CCI_REG8(0x0820), 0x0b },
+	{ CCI_REG8(0x0821), 0x88 },
+	{ CCI_REG8(0x0822), 0x00 },
+	{ CCI_REG8(0x0823), 0x00 },
+	{ CCI_REG8(0x0342), 0x10 },
+	{ CCI_REG8(0x0343), 0x68 },
+	{ CCI_REG8(0x0340), 0x09 },
+	{ CCI_REG8(0x0341), 0x48 },
+	{ CCI_REG8(0x0344), 0x00 },
+	{ CCI_REG8(0x0345), 0x00 },
+	{ CCI_REG8(0x0346), 0x00 },
+	{ CCI_REG8(0x0347), 0x00 },
+	{ CCI_REG8(0x0348), 0x0f },
+	{ CCI_REG8(0x0349), 0x1f },
+	{ CCI_REG8(0x034a), 0x08 },
+	{ CCI_REG8(0x034b), 0x8f },
+	{ CCI_REG8(0x0381), 0x01 },
+	{ CCI_REG8(0x0383), 0x01 },
+	{ CCI_REG8(0x0385), 0x01 },
+	{ CCI_REG8(0x0387), 0x01 },
+	{ CCI_REG8(0x0900), 0x00 },
+	{ CCI_REG8(0x0901), 0x11 },
+	{ CCI_REG8(0x0401), 0x00 },
+	{ CCI_REG8(0x0404), 0x00 },
+	{ CCI_REG8(0x0405), 0x10 },
+	{ CCI_REG8(0x0408), 0x00 },
+	{ CCI_REG8(0x0409), 0x00 },
+	{ CCI_REG8(0x040a), 0x00 },
+	{ CCI_REG8(0x040b), 0x00 },
+	{ CCI_REG8(0x040c), 0x0f },
+	{ CCI_REG8(0x040d), 0x20 },
+	{ CCI_REG8(0x040e), 0x08 },
+	{ CCI_REG8(0x040f), 0x90 },
+	{ CCI_REG8(0x300d), 0x00 },
+	{ CCI_REG8(0x034c), 0x0f },
+	{ CCI_REG8(0x034d), 0x20 },
+	{ CCI_REG8(0x034e), 0x08 },
+	{ CCI_REG8(0x034f), 0x90 },
+	{ CCI_REG8(0x0202), 0x09 },
+	{ CCI_REG8(0x0203), 0x3e },
+	{ CCI_REG8(0x0204), 0x00 },
+	{ CCI_REG8(0x0205), 0x00 },
+	{ CCI_REG8(0x020e), 0x01 },
+	{ CCI_REG8(0x020f), 0x00 },
+	{ CCI_REG8(0x0210), 0x01 },
+	{ CCI_REG8(0x0211), 0x00 },
+	{ CCI_REG8(0x0212), 0x01 },
+	{ CCI_REG8(0x0213), 0x00 },
+	{ CCI_REG8(0x0214), 0x01 },
+	{ CCI_REG8(0x0215), 0x00 },
+	{ CCI_REG8(0x6568), 0x00 },
+	{ CCI_REG8(0x6b11), 0x8f },
+	{ CCI_REG8(0x6b12), 0xab },
+	{ CCI_REG8(0x6b13), 0xaa },
+	{ CCI_REG8(0x0220), 0x00 },
+	{ CCI_REG8(0x0b00), 0x00 },
+};
+
 static const struct cci_reg_sequence imx268_1932x1096_30fps_regs[] = {
 	{ CCI_REG8(0x0112), 0x0a },
 	{ CCI_REG8(0x0113), 0x0a },
@@ -194,6 +270,9 @@ struct imx268_mode {
 	}
 
 static const struct imx268_mode imx268_modes[] = {
+	IMX268_MODE(3872, 2192, 4200, 2376, 295200000,
+		    IMX268_LINK_FREQ_369MHZ, 0, 0,
+		    imx268_3872x2192_30fps_regs),
 	IMX268_MODE(1932, 1096, 6984, 1156, 242400000,
 		    IMX268_LINK_FREQ_303MHZ, 0, 0,
 		    imx268_1932x1096_30fps_regs),
@@ -355,7 +434,8 @@ static int imx268_init_controls(struct imx268 *imx268)
 	imx268->link_freq = v4l2_ctrl_new_int_menu(hdl, ops,
 						   V4L2_CID_LINK_FREQ,
 						   ARRAY_SIZE(imx268_link_freq_menu) - 1,
-						   0, imx268_link_freq_menu);
+						   mode->link_freq_index,
+						   imx268_link_freq_menu);
 	if (imx268->link_freq)
 		imx268->link_freq->flags |= V4L2_CTRL_FLAG_READ_ONLY;
 
