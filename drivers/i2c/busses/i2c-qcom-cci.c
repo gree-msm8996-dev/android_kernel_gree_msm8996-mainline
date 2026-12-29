@@ -839,7 +839,7 @@ static const struct cci_data cci_msm8996_data = {
 		.thd_dat = 22,
 		.thd_sta = 162,
 		.tbuf = 227,
-		.scl_stretch_en = 0,
+		.scl_stretch_en = 1,
 		.trdhld = 6,
 		.tsp = 3
 	},
@@ -851,7 +851,7 @@ static const struct cci_data cci_msm8996_data = {
 		.thd_dat = 22,
 		.thd_sta = 35,
 		.tbuf = 62,
-		.scl_stretch_en = 0,
+		.scl_stretch_en = 1,
 		.trdhld = 6,
 		.tsp = 3
 	},
@@ -863,7 +863,7 @@ static const struct cci_data cci_msm8996_data = {
 		.thd_dat = 16,
 		.thd_sta = 15,
 		.tbuf = 24,
-		.scl_stretch_en = 0,
+		.scl_stretch_en = 1,
 		.trdhld = 3,
 		.tsp = 3
 	},
