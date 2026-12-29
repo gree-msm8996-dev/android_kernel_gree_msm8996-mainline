@@ -73,8 +73,8 @@
 #define IMX362_VCM_OP_SPECIAL		0x8c
 #define IMX362_VCM_CMD_EI		0x01
 #define IMX362_VCM_FW_CHUNK		9
-#define IMX362_VCM_FOCUS_MIN		0
-#define IMX362_VCM_FOCUS_MAX		1023
+#define IMX362_VCM_FOCUS_MIN		400
+#define IMX362_VCM_FOCUS_MAX		780
 #define IMX362_VCM_FOCUS_DEFAULT	531
 
 /* Rear EEPROM (qcom,eeprom@0) factory BU63165 OIS/Hall calibration block. */
@@ -548,10 +548,14 @@ struct imx362 {
 	struct v4l2_ctrl *hflip;
 	struct v4l2_ctrl *vflip;
 	struct v4l2_ctrl *focus;
+	struct v4l2_ctrl *ois;
 
 	const struct imx362_mode *cur_mode;
 	bool vcm_initialized;
 	bool vcm_failed;
+	bool ois_active;
+	u8 eeprom_data[8192];
+	bool eeprom_valid;
 };
 
 static inline struct imx362 *to_imx362(struct v4l2_subdev *sd)
@@ -711,6 +715,137 @@ static int imx362_vcm_power_cycle(struct imx362 *imx362)
  * (0x0b3a..0x0b63, matching stock libmmcamera_fudan_fm24c64d_imx362_eeprom.so
  * af_get_ois_calibration_data()).
  */
+static void imx362_cache_eeprom(struct imx362 *imx362)
+{
+	unsigned int off;
+
+	if (imx362->eeprom_valid)
+		return;
+
+	for (off = 0; off < sizeof(imx362->eeprom_data); off += 8) {
+		u8 tx[2] = { off >> 8, off & 0xff };
+		struct i2c_msg msgs[2] = {
+			{
+				.addr = IMX362_EEPROM_I2C_ADDR,
+				.flags = 0,
+				.len = sizeof(tx),
+				.buf = tx,
+			},
+			{
+				.addr = IMX362_EEPROM_I2C_ADDR,
+				.flags = I2C_M_RD,
+				.len = 8,
+				.buf = imx362->eeprom_data + off,
+			},
+		};
+		int ret = i2c_transfer(imx362->client->adapter, msgs, 2);
+
+		if (ret != 2) {
+			dev_warn(imx362->dev,
+				 "IMX362 EEPROM dump failed at 0x%04x: %d\n",
+				 off, ret < 0 ? ret : -EIO);
+			return;
+		}
+	}
+	imx362->eeprom_valid = true;
+	dev_info(imx362->dev, "IMX362 cached 8192-byte rear EEPROM\n");
+}
+
+static ssize_t eeprom_read(struct file *filp, struct kobject *kobj,
+			   const struct bin_attribute *attr,
+			   char *buf, loff_t off, size_t count)
+{
+	struct device *dev = kobj_to_dev(kobj);
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx362 *imx362 = to_imx362(sd);
+
+	if (!imx362->eeprom_valid)
+		return 0;
+	if (off >= sizeof(imx362->eeprom_data))
+		return 0;
+	if (off + count > sizeof(imx362->eeprom_data))
+		count = sizeof(imx362->eeprom_data) - off;
+	memcpy(buf, imx362->eeprom_data + off, count);
+	return count;
+}
+
+static BIN_ATTR_RO(eeprom, 8192);
+
+static ssize_t ois_enable_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx362 *imx362 = to_imx362(sd);
+
+	return sysfs_emit(buf, "%d\n", imx362->ois_active ? 1 : 0);
+}
+
+static ssize_t ois_enable_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct imx362 *imx362 = to_imx362(sd);
+	int val, ret;
+
+	ret = kstrtoint(buf, 0, &val);
+	if (ret)
+		return ret;
+	if (imx362->ois) {
+		ret = v4l2_ctrl_s_ctrl(imx362->ois, !!val);
+		if (ret)
+			return ret;
+	}
+	return count;
+}
+
+static DEVICE_ATTR_RW(ois_enable);
+
+static int imx362_vcm_set_ois(struct imx362 *imx362, bool enable)
+{
+	static const struct {
+		u8 reg;
+		u16 val;
+	} ois_on_seq[] = {
+		{ 0x7f, 0x0c0c },
+		{ 0x36, 0x7ff0 }, { 0x40, 0x7ff0 }, { 0x43, 0x1482 }, { 0x1b, 0x0080 },
+		{ 0xb6, 0x7ff0 }, { 0xc0, 0x7ff0 }, { 0xc3, 0x1482 }, { 0x9b, 0x0080 },
+		{ 0x38, 0x222f }, { 0xb8, 0x222f }, { 0x47, 0x1aeb }, { 0xc7, 0x1aeb },
+		{ 0x7f, 0x0d0d },
+	};
+	u16 mode_rb = 0, ois_sts = 0;
+	unsigned int i;
+	int ret;
+
+	if (imx362->vcm_initialized && imx362->ois_active == enable)
+		return 0;
+
+	if (!enable) {
+		ret = imx362_vcm_mem_write(imx362, 0x7f, 0x0c0c);
+		if (!ret) {
+			imx362->ois_active = false;
+			dev_info(imx362->dev,
+				 "BU63165 OIS disabled (centering 0x0c0c)\n");
+		}
+		return ret;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(ois_on_seq); i++) {
+		ret = imx362_vcm_mem_write(imx362, ois_on_seq[i].reg,
+					   ois_on_seq[i].val);
+		if (ret)
+			return ret;
+	}
+	fsleep(2000);
+	imx362->ois_active = true;
+	imx362_vcm_mem_read(imx362, 0x7f, &mode_rb);
+	imx362_vcm_mem_read(imx362, 0xf7, &ois_sts);
+	dev_info(imx362->dev,
+		 "BU63165 OIS enabled: 0x7f=0x%04x OIS_STS=0x%04x\n",
+		 mode_rb, ois_sts);
+	return 0;
+}
+
 static int imx362_vcm_load_eeprom_cal(struct imx362 *imx362)
 {
 	static const u16 cal_regs[17] = {
@@ -847,8 +982,15 @@ static int imx362_vcm_init_once(struct imx362 *imx362)
 	if (ois_ok) {
 		u8 ei_cmd[2] = { IMX362_VCM_OP_SPECIAL, IMX362_VCM_CMD_EI };
 
-		/* Non-fatal: load factory Hall/OIS calibration from EEPROM. */
+		/* Non-fatal: cache full 8KB EEPROM and load Hall/OIS calibration. */
+		imx362_cache_eeprom(imx362);
 		imx362_vcm_load_eeprom_cal(imx362);
+
+		/* Wake BU63165 onboard SPI gyroscope (PWR_MGMT_1 0x6b = 0x01) before OIS. */
+		imx362_vcm_peripheral_write(imx362, 0x18, 0x000f);
+		imx362_vcm_peripheral_write(imx362, 0x1b, 0x6b01);
+		imx362_vcm_peripheral_write(imx362, 0x1c, 0x0000);
+		fsleep(30000);
 
 		/* Start BU63165 DSP calculation (requires CCI clock stretch). */
 		ret = imx362_vcm_raw_write(imx362, ei_cmd, sizeof(ei_cmd));
@@ -856,11 +998,10 @@ static int imx362_vcm_init_once(struct imx362 *imx362)
 			return ret;
 		fsleep(10000);
 
-		/* Stock libois_bu63165.so ois_disable / centering: mem 0x7f = 0x0c0c. */
-		ret = imx362_vcm_mem_write(imx362, 0x7f, 0x0c0c);
+		imx362->ois_active = false;
+		ret = imx362_vcm_set_ois(imx362, imx362->ois ? !!imx362->ois->val : true);
 		if (ret)
 			return ret;
-		fsleep(2000);
 	}
 
 	return imx362_vcm_set_focus(imx362, IMX362_VCM_FOCUS_DEFAULT);
@@ -900,7 +1041,7 @@ static int imx362_vcm_set_focus(struct imx362 *imx362, u32 pos)
 	u8 buf[5];
 
 	pos = clamp(pos, IMX362_VCM_FOCUS_MIN, IMX362_VCM_FOCUS_MAX);
-	dev_dbg(imx362->dev, "VCM focus -> %u\n", pos);
+	dev_info_ratelimited(imx362->dev, "VCM focus -> %u\n", pos);
 
 	/* Atomic ROHM I2C_OIS_F0123_wr_(0x90, 0x00, pos) mailbox write. */
 	buf[0] = IMX362_VCM_OP_F0123;
@@ -980,6 +1121,11 @@ static int imx362_set_ctrl(struct v4l2_ctrl *ctrl)
 			ret = 0;
 		}
 		break;
+	case V4L2_CID_IMAGE_STABILIZATION:
+		if (imx362->vcm_failed || !imx362->vcm_initialized)
+			break;
+		ret = imx362_vcm_set_ois(imx362, !!ctrl->val);
+		break;
 	default:
 		ret = -EINVAL;
 		break;
@@ -1007,7 +1153,7 @@ static int imx362_init_controls(struct imx362 *imx362)
 	if (ret)
 		return ret;
 
-	v4l2_ctrl_handler_init(hdl, 10);
+	v4l2_ctrl_handler_init(hdl, 11);
 
 	imx362->link_freq = v4l2_ctrl_new_int_menu(hdl, ops,
 						   V4L2_CID_LINK_FREQ,
@@ -1058,6 +1204,9 @@ static int imx362_init_controls(struct imx362 *imx362)
 					  IMX362_VCM_FOCUS_MAX, 1,
 					  IMX362_VCM_FOCUS_DEFAULT);
 
+	imx362->ois = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_IMAGE_STABILIZATION,
+					0, 1, 1, 1);
+
 	v4l2_ctrl_new_fwnode_properties(hdl, ops, &props);
 
 	if (hdl->error) {
@@ -1104,11 +1253,13 @@ static int imx362_enable_streams(struct v4l2_subdev *sd,
 	 * its init may power-cycle the shared camera rails, after which the
 	 * sensor still needs its software reset and register configuration.
 	 */
-	ret = imx362_vcm_init(imx362);
-	if (ret) {
-		dev_warn(imx362->dev, "BU63165 VCM init failed: %d\n", ret);
-		imx362->vcm_initialized = false;
-		imx362->vcm_failed = true;
+	if (!imx362->vcm_initialized) {
+		ret = imx362_vcm_init(imx362);
+		if (ret) {
+			dev_warn(imx362->dev, "BU63165 VCM init failed: %d\n", ret);
+			imx362->vcm_initialized = false;
+			imx362->vcm_failed = true;
+		}
 	}
 
 	ret = cci_write(imx362->regmap, IMX362_REG_SOFTWARE_RESET, 0x01, NULL);
@@ -1381,6 +1532,7 @@ static int imx362_power_off(struct device *dev)
 
 	imx362->vcm_initialized = false;
 	imx362->vcm_failed = true;
+	imx362->ois_active = false;
 	gpiod_set_value_cansleep(imx362->af_pwdm_gpio, 0);
 	gpiod_set_value_cansleep(imx362->vaf_gpio, 0);
 
@@ -1548,6 +1700,11 @@ static int imx362_probe(struct i2c_client *client)
 		goto err_rpm_disable;
 	}
 
+	if (sysfs_create_bin_file(&dev->kobj, &bin_attr_eeprom))
+		dev_warn(dev, "failed to create eeprom sysfs attr\n");
+	if (device_create_file(dev, &dev_attr_ois_enable))
+		dev_warn(dev, "failed to create ois_enable sysfs attr\n");
+
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
 	pm_runtime_idle(dev);
@@ -1573,6 +1730,8 @@ static void imx362_remove(struct i2c_client *client)
 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
 	struct imx362 *imx362 = to_imx362(sd);
 
+	device_remove_file(imx362->dev, &dev_attr_ois_enable);
+	sysfs_remove_bin_file(&imx362->dev->kobj, &bin_attr_eeprom);
 	v4l2_async_unregister_subdev(sd);
 	v4l2_subdev_cleanup(sd);
 	media_entity_cleanup(&sd->entity);
