@@ -275,6 +275,21 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 
+		/*
+		 * PM8994 RTC (same cell as pm8941-rtc).  Keep it read-only on
+		 * mainline: writing the RTC registers directly wedges the PMIC
+		 * bus and trips the watchdog, so do NOT add allow-set-time.
+		 * Android's SystemClockTime ioctl fails safely with -ENODEV and
+		 * time persistence is handled by userspace TimeKeep via
+		 * /sys/class/rtc/rtc0/since_epoch.
+		 */
+		rtc@6000 {
+			compatible = "qcom,pm8941-rtc";
+			reg = <0x6000>, <0x6100>;
+			reg-names = "rtc", "alarm";
+			interrupts = <0x0 0x61 0x1 IRQ_TYPE_EDGE_RISING>;
+		};
+
 		pm8994_pon: pon@800 {
 			compatible = "qcom,pm8916-pon";
 			reg = <0x800>;
