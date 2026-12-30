@@ -586,4 +586,10 @@ source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
+config GOODIX_FP
+	tristate "Goodix fingerprint AP power/reset/IRQ/SPI-clock driver"
+	depends on OF && GPIOLIB && INPUT
+	help
+	  Provides /dev/goodix_fp for Goodix TrustZone fingerprint sensors.
+
 endmenu

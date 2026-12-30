@@ -94,4 +94,10 @@ config QCOM_QSEECOM_UEFISECAPP
 	  Select Y here to provide access to EFI variables on the aforementioned
 	  platforms.
 
+config QCOM_QSEECOM_USER
+	tristate "Qualcomm QSEECOM userspace /dev/qseecom and /dev/ion compat"
+	depends on QCOM_SCM && DMA_SHARED_BUFFER
+	help
+	  Exposes /dev/qseecom and legacy /dev/ion compat for Qualcomm QSEE TAs.
+
 endmenu

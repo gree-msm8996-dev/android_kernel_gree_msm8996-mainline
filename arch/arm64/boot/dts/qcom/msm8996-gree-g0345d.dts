@@ -11,6 +11,7 @@
 
 #include "msm8996.dtsi"
 #include "pmi8994.dtsi"
+#include <dt-bindings/clock/qcom,rpmcc.h>
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/linux-event-codes.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
@@ -1456,5 +1457,43 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <&nfc_int_active &nfc_disable_active
 			     &nfc_firm_default &nfc_clkreq_default &nfc_ese_default>;
+	};
+};
+
+/* G0345D Goodix Fingerprint sensor (SPI5 owned by TrustZone, AP manages power/reset/IRQ/clocks). */
+&tlmm {
+	fp_spi5_active: fp-spi5-active-state {
+		pins = "gpio81", "gpio82", "gpio83", "gpio84";
+		function = "blsp_spi5";
+		drive-strength = <6>;
+		bias-pull-up;
+	};
+
+	fp_irq_default: fp-irq-default-state {
+		pins = "gpio121";
+		function = "gpio";
+		drive-strength = <8>;
+		input-enable;
+		bias-disable;
+	};
+};
+
+/ {
+	goodix_fp: goodix-fp {
+		compatible = "goodix,fingerprint";
+		clocks = <&gcc GCC_BLSP1_QUP5_SPI_APPS_CLK>,
+			 <&gcc GCC_BLSP1_AHB_CLK>;
+		clock-names = "core_clk", "iface_clk";
+		pinctrl-names = "default";
+		pinctrl-0 = <&fp_spi5_active &fp_irq_default>;
+		pwr-gpios = <&tlmm 148 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+		irq-gpios = <&tlmm 121 GPIO_ACTIVE_HIGH>;
+	};
+
+	qseecom_user: qseecom-user {
+		compatible = "qcom,qseecom-user";
+		clocks = <&rpmcc RPM_SMD_CE1_CLK>;
+		clock-names = "ce1_clk";
 	};
 };

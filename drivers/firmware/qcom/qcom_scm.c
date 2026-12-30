@@ -2588,6 +2588,16 @@ bool qcom_scm_is_available(void)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_is_available);
 
+int qcom_scm_qseecom_raw_call(const struct qcom_scm_desc *desc,
+			      struct qcom_scm_res *res)
+{
+	if (!__scm)
+		return -EPROBE_DEFER;
+
+	return qcom_scm_call(__scm->dev, desc, res);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_qseecom_raw_call);
+
 static int qcom_scm_fill_irq_fwspec_params(struct irq_fwspec *fwspec, u32 hwirq)
 {
 	if (hwirq >= GIC_SPI_BASE && hwirq <= GIC_MAX_SPI) {
