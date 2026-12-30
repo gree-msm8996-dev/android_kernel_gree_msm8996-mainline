@@ -293,6 +293,7 @@ struct wcd_slim_codec_dai_data {
 	struct list_head slim_ch_list;
 	struct slim_stream_config sconfig;
 	struct slim_stream_runtime *sruntime;
+	bool slim_enabled;
 };
 
 struct wcd9335_codec {
@@ -1954,6 +1955,49 @@ static int wcd9335_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int wcd9335_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
+{
+	struct snd_soc_component *comp = dai->component;
+	struct wcd9335_codec *wcd = snd_soc_component_get_drvdata(comp);
+	struct wcd_slim_codec_dai_data *dai_data = &wcd->dai[dai->id];
+
+	/*
+	 * mute_stream(0) runs in __soc_pcm_prepare() right AFTER DAPM
+	 * SND_SOC_DAPM_STREAM_START has powered up MCLK, RX_BIAS, SLIM IFC,
+	 * interpolator/decimator clocks, and EAR PA; mute_stream(1) runs in
+	 * __soc_pcm_hw_free() right BEFORE DAPM STOP frees sconfig.chs.
+	 * Enabling SLIMbus here makes q6voice (which never calls TRIGGER_START)
+	 * start SLIMbus cleanly without RX FIFO overflow.
+	 */
+	if (!mute) {
+		if (dai_data->sruntime && !dai_data->slim_enabled &&
+		    dai_data->sconfig.chs && dai_data->sconfig.ch_count) {
+			int r1 = slim_stream_prepare(dai_data->sruntime,
+						     &dai_data->sconfig);
+			int r2 = slim_stream_enable(dai_data->sruntime);
+			dai_data->slim_enabled = true;
+			if (dai->id == AIF1_PB) {
+				dev_info(wcd->dev,
+					 "SLIM enable dai=%d rate=%u ch=%u mask=0x%x r=%d/%d EAR=0x%x RX0_CTL=0x%x RX0_VOL=0x%x\n",
+					 dai->id, dai_data->sconfig.rate,
+					 dai_data->sconfig.ch_count,
+					 dai_data->sconfig.port_mask, r1, r2,
+					 snd_soc_component_read(comp, WCD9335_ANA_EAR),
+					 snd_soc_component_read(comp, WCD9335_CDC_RX0_RX_PATH_CTL),
+					 snd_soc_component_read(comp, WCD9335_CDC_RX0_RX_VOL_CTL));
+			}
+		}
+	} else {
+		if (dai_data->sruntime && dai_data->slim_enabled) {
+			slim_stream_disable(dai_data->sruntime);
+			slim_stream_unprepare(dai_data->sruntime);
+			dai_data->slim_enabled = false;
+		}
+	}
+
+	return 0;
+}
+
 static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
 			   struct snd_soc_dai *dai)
 {
@@ -1969,15 +2013,21 @@ static int wcd9335_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		cfg = &dai_data->sconfig;
-		slim_stream_prepare(dai_data->sruntime, cfg);
-		slim_stream_enable(dai_data->sruntime);
+		if (dai_data->sruntime && !dai_data->slim_enabled) {
+			cfg = &dai_data->sconfig;
+			slim_stream_prepare(dai_data->sruntime, cfg);
+			slim_stream_enable(dai_data->sruntime);
+			dai_data->slim_enabled = true;
+		}
 		break;
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
-		slim_stream_disable(dai_data->sruntime);
-		slim_stream_unprepare(dai_data->sruntime);
+		if (dai_data->sruntime && dai_data->slim_enabled) {
+			slim_stream_disable(dai_data->sruntime);
+			slim_stream_unprepare(dai_data->sruntime);
+			dai_data->slim_enabled = false;
+		}
 		break;
 	default:
 		break;
@@ -2067,6 +2117,7 @@ static int wcd9335_get_channel_map(const struct snd_soc_dai *dai,
 
 static const struct snd_soc_dai_ops wcd9335_dai_ops = {
 	.hw_params = wcd9335_hw_params,
+	.mute_stream = wcd9335_mute_stream,
 	.trigger = wcd9335_trigger,
 	.set_channel_map = wcd9335_set_channel_map,
 	.get_channel_map = wcd9335_get_channel_map,
@@ -3022,6 +3073,7 @@ static int wcd9335_codec_enable_slim(struct snd_soc_dapm_widget *w,
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		kfree(dai->sconfig.chs);
+		dai->sconfig.chs = NULL;
 
 		break;
 	}

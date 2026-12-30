@@ -155,19 +155,16 @@ struct vss_ivocproc_cmd_create_full_control_session_v2_cmd {
 } __packed;
 
 static struct q6voice_session *
-q6cvp_create_session(enum q6voice_path_type path, u16 tx_port, u16 rx_port,
-		     u32 opcode)
+q6cvp_create_session_topo(enum q6voice_path_type path, u16 tx_port, u16 rx_port,
+			  u32 opcode, u32 tx_topo, u32 rx_topo)
 {
 	struct vss_ivocproc_cmd_create_full_control_session_v2_cmd cmd;
 
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = opcode;
-
-	/* Use the G0345D stock ACDB voice topology IDs. */
-	cmd.tx_topology_id = VSS_IVOCPROC_TOPOLOGY_ID_TX_G0345D;
-	cmd.rx_topology_id = VSS_IVOCPROC_TOPOLOGY_ID_RX_G0345D;
-
+	cmd.tx_topology_id = tx_topo;
+	cmd.rx_topology_id = rx_topo;
 	cmd.direction = VSS_IVOCPROC_DIRECTION_RX_TX;
 	cmd.tx_port_id = tx_port;
 	cmd.rx_port_id = rx_port;
@@ -178,19 +175,41 @@ q6cvp_create_session(enum q6voice_path_type path, u16 tx_port, u16 rx_port,
 	return q6voice_session_create(Q6VOICE_SERVICE_CVP, path, &cmd.hdr);
 }
 
+struct q6voice_session *q6cvp_session_create_v2_topo(enum q6voice_path_type path,
+						     u16 tx_port, u16 rx_port,
+						     u32 tx_topo, u32 rx_topo)
+{
+	return q6cvp_create_session_topo(path, tx_port, rx_port,
+					 VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2,
+					 tx_topo, rx_topo);
+}
+EXPORT_SYMBOL_GPL(q6cvp_session_create_v2_topo);
+
+struct q6voice_session *q6cvp_session_create_v3_topo(enum q6voice_path_type path,
+						     u16 tx_port, u16 rx_port,
+						     u32 tx_topo, u32 rx_topo)
+{
+	return q6cvp_create_session_topo(path, tx_port, rx_port,
+					 VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3,
+					 tx_topo, rx_topo);
+}
+EXPORT_SYMBOL_GPL(q6cvp_session_create_v3_topo);
+
 struct q6voice_session *q6cvp_session_create(enum q6voice_path_type path,
 					     u16 tx_port, u16 rx_port)
 {
-	return q6cvp_create_session(path, tx_port, rx_port,
-				    VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2);
+	return q6cvp_session_create_v2_topo(path, tx_port, rx_port,
+					    VSS_IVOCPROC_TOPOLOGY_ID_TX_G0345D,
+					    VSS_IVOCPROC_TOPOLOGY_ID_RX_G0345D);
 }
 EXPORT_SYMBOL_GPL(q6cvp_session_create);
 
 struct q6voice_session *q6cvp_session_create_v3(enum q6voice_path_type path,
 						u16 tx_port, u16 rx_port)
 {
-	return q6cvp_create_session(path, tx_port, rx_port,
-				    VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3);
+	return q6cvp_session_create_v3_topo(path, tx_port, rx_port,
+					    VSS_IVOCPROC_TOPOLOGY_ID_TX_G0345D,
+					    VSS_IVOCPROC_TOPOLOGY_ID_RX_G0345D);
 }
 EXPORT_SYMBOL_GPL(q6cvp_session_create_v3);
 
@@ -204,7 +223,8 @@ struct vss_ivocproc_cmd_set_device_v3 {
 	u16 ec_ref_port_id;
 } __packed;
 
-int q6cvp_set_device(struct q6voice_session *cvp, u16 tx_port, u16 rx_port)
+int q6cvp_set_device_topo(struct q6voice_session *cvp, u16 tx_port, u16 rx_port,
+			  u32 tx_topo, u32 rx_topo)
 {
 	struct vss_ivocproc_cmd_set_device_v3 cmd;
 
@@ -213,12 +233,20 @@ int q6cvp_set_device(struct q6voice_session *cvp, u16 tx_port, u16 rx_port)
 	cmd.hdr.opcode = VSS_IVOCPROC_CMD_SET_DEVICE_V3;
 	cmd.tx_port_id = tx_port;
 	cmd.rx_port_id = rx_port;
-	cmd.tx_topology_id = VSS_IVOCPROC_TOPOLOGY_ID_TX_G0345D;
-	cmd.rx_topology_id = VSS_IVOCPROC_TOPOLOGY_ID_RX_G0345D;
+	cmd.tx_topology_id = tx_topo;
+	cmd.rx_topology_id = rx_topo;
 	cmd.vocproc_mode = VSS_IVOCPROC_VOCPROC_MODE_EC_INT_MIXING;
 	cmd.ec_ref_port_id = VSS_IVOCPROC_PORT_ID_NONE;
 
 	return q6voice_common_send(cvp, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6cvp_set_device_topo);
+
+int q6cvp_set_device(struct q6voice_session *cvp, u16 tx_port, u16 rx_port)
+{
+	return q6cvp_set_device_topo(cvp, tx_port, rx_port,
+				     VSS_IVOCPROC_TOPOLOGY_ID_TX_G0345D,
+				     VSS_IVOCPROC_TOPOLOGY_ID_RX_G0345D);
 }
 EXPORT_SYMBOL_GPL(q6cvp_set_device);
 

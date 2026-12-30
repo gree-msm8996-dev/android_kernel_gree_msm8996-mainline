@@ -455,38 +455,73 @@ static int q6voice_path_start(struct q6voice_path *p)
 	if (!cvp) {
 		u16 tx_port = q6afe_get_port_id(p->tx_port);
 		u16 rx_port = q6afe_get_port_id(p->rx_port);
+		static const struct {
+			const char *label;
+			bool v3;
+			bool set_dev;
+			u32 tx_topo;
+			u32 rx_topo;
+		} tries[] = {
+			{ "V3-DEFAULT",        true,  false, Q6CVP_TOPO_TX_SM_ECNS, Q6CVP_TOPO_RX_DEFAULT },
+			{ "V3-DEFAULT-SETDEV", true,  true,  Q6CVP_TOPO_TX_SM_ECNS, Q6CVP_TOPO_RX_DEFAULT },
+			{ "V3-NONE",           true,  false, Q6CVP_TOPO_NONE,       Q6CVP_TOPO_NONE },
+			{ "V2-DEFAULT",        false, false, Q6CVP_TOPO_TX_SM_ECNS, Q6CVP_TOPO_RX_DEFAULT },
+		};
+		int i;
 
-		/* G0345D stock ADSP is CVD 2.x: it requires the V3 CVP session
-		 * plus device channel info, endpoint media format and topology
-		 * commit; V2 alone returns success but never installs a working
-		 * voice topology (call audio stays silent). */
-		cvp = q6cvp_session_create_v3(p->type, tx_port, rx_port);
-		if (!IS_ERR(cvp)) {
+		cvp = ERR_PTR(-EIO);
+		for (i = 0; i < ARRAY_SIZE(tries); i++) {
+			struct q6voice_session *cand;
 			int err;
 
-			err = q6cvp_set_device(cvp, tx_port, rx_port);
-			if (err)
-				dev_warn(dev, "CVP set device failed: %d\n", err);
-			err = q6cvp_set_dev_channels(cvp, 1, 1);
-			if (err)
-				dev_warn(dev, "CVP set dev channels failed: %d\n", err);
-			/* This ADSP is CVD 2.2 (SET_PARAM_V3 unsupported, V2
-			 * media format rejected), so skip media format params. */
-			err = q6cvp_topology_commit(cvp);
-			if (err)
-				dev_warn(dev, "CVP topology commit failed: %d\n", err);
-			dev_info(dev, "q6voice: CVD V3 session configured tx=%u rx=%u\n",
-				 tx_port, rx_port);
-		} else {
-			dev_warn(dev, "CVP V3 create failed (%ld), falling back to V2\n",
-				 PTR_ERR(cvp));
-			cvp = q6cvp_session_create(p->type, tx_port, rx_port);
+			if (tries[i].v3) {
+				cand = q6cvp_session_create_v3_topo(p->type, tx_port, rx_port,
+								    tries[i].tx_topo,
+								    tries[i].rx_topo);
+				if (IS_ERR(cand)) {
+					dev_warn(dev, "CVP %s create failed: %ld\n",
+						 tries[i].label, PTR_ERR(cand));
+					continue;
+				}
+				if (tries[i].set_dev) {
+					err = q6cvp_set_device_topo(cand, tx_port, rx_port,
+								    tries[i].tx_topo,
+								    tries[i].rx_topo);
+					if (err)
+						dev_warn(dev, "CVP %s set device failed: %d\n",
+							 tries[i].label, err);
+				}
+				err = q6cvp_set_dev_channels(cand, 1, 1);
+				if (err)
+					dev_warn(dev, "CVP %s set dev channels failed: %d\n",
+						 tries[i].label, err);
+				err = q6cvp_topology_commit(cand);
+				if (err) {
+					dev_warn(dev, "CVP %s topology commit failed: %d\n",
+						 tries[i].label, err);
+					q6voice_session_release(cand);
+					continue;
+				}
+			} else {
+				cand = q6cvp_session_create_v2_topo(p->type, tx_port, rx_port,
+								    tries[i].tx_topo,
+								    tries[i].rx_topo);
+				if (IS_ERR(cand)) {
+					dev_warn(dev, "CVP %s create failed: %ld\n",
+						 tries[i].label, PTR_ERR(cand));
+					continue;
+				}
+			}
+			dev_info(dev, "q6voice: CVP %s ready tx=%#x rx=%#x topo=%#x/%#x\n",
+				 tries[i].label, tx_port, rx_port,
+				 tries[i].tx_topo, tries[i].rx_topo);
+			cvp = cand;
+			break;
 		}
 		if (IS_ERR(cvp))
 			return PTR_ERR(cvp);
 		p->runtime->sessions[Q6VOICE_SERVICE_CVP] = cvp;
 	}
-
 	if (p->rx_port == QUATERNARY_MI2S_RX)
 		q6voice_register_calibration(p->v, &p->v->cal_profiles[1],
 					     mvm, cvs, cvp);

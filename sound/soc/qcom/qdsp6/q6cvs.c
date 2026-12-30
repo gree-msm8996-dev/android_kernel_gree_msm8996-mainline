@@ -36,7 +36,8 @@ static const char *q6cvs_session_name(enum q6voice_path_type path)
 	case Q6VOICE_PATH_VOICE:
 		return "default modem voice";
 	case Q6VOICE_PATH_VOLTE:
-		return "default volte voice";
+		/* G0345D MSM8996 MPSS uses VOICEMMODE1 (0x11C05000) for VoLTE */
+		return "11C05000";
 	default:
 		return NULL;
 	}
@@ -48,12 +49,15 @@ struct q6voice_session *q6cvs_session_create(enum q6voice_path_type path)
 	const char *session_name;
 
 	memset(&cmd, 0, sizeof(cmd));
-	cmd.hdr.pkt_size = sizeof(cmd);
 	cmd.hdr.opcode = VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION;
 
 	session_name = q6cvs_session_name(path);
-	if (session_name)
-		strscpy(cmd.name, session_name, sizeof(cmd.name));
+	if (session_name) {
+		size_t n = strscpy(cmd.name, session_name, sizeof(cmd.name));
+		cmd.hdr.pkt_size = sizeof(struct apr_hdr) + n + 1;
+	} else {
+		cmd.hdr.pkt_size = sizeof(cmd);
+	}
 
 	return q6voice_session_create(Q6VOICE_SERVICE_CVS, path, &cmd.hdr);
 }
