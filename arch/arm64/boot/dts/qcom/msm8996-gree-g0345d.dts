@@ -1143,6 +1143,13 @@
 			bias-disable;
 		};
 	};
+
+	cam1_af_default: cam1-af-default-state {
+		pins = "gpio69";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
 };
 
 / {
@@ -1250,6 +1257,23 @@
 &cci_i2c1 {
 	clock-frequency = <400000>;
 
+	/*
+	 * Front camera IMX268 autofocus VCM: Dongwoon DW9714 on CCI master 1,
+	 * address 0x0c, VAF supplied by PM8994 L23 and enabled by TLMM69
+	 * (CAM_AF_PWDM2, active-high enable, represented as active-low
+	 * powerdown for the DW9714 driver).
+	 */
+	front_lens: camera-lens@c {
+		compatible = "dongwoon,dw9714";
+		reg = <0x0c>;
+
+		vcc-supply = <&vreg_l23a_2p85>;
+		powerdown-gpios = <&tlmm 69 GPIO_ACTIVE_LOW>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&cam1_af_default>;
+	};
+
 	camera@10 {
 		compatible = "sony,imx268";
 		reg = <0x10>;
@@ -1266,6 +1290,8 @@
 
 		pinctrl-names = "default";
 		pinctrl-0 = <&cam1_default>;
+
+		lens-focus = <&front_lens>;
 
 		orientation = <1>;
 		rotation = <90>;
