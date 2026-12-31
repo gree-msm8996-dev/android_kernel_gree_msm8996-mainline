@@ -155,4 +155,12 @@ config LEDS_TPS6131X
 
 	  This driver can be built as a module, it will be called "leds-tps6131x".
 
+config LEDS_QCOM_PMI8994_FLASH
+	tristate "LED support for Qualcomm PMI8994 QPNP flash LED"
+	depends on MFD_SPMI_PMIC || COMPILE_TEST
+	depends on LEDS_CLASS_FLASH && OF
+	help
+	  This option enables support for the Qualcomm PMI8994 QPNP
+	  dual-channel flash/torch LED controller at SPMI 0xd300.
+
 endif # LEDS_CLASS_FLASH

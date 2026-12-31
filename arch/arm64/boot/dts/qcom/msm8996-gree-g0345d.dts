@@ -706,6 +706,16 @@
 			regulator-name = "vreg_lvs1a_1p8";
 		};
 	};
+
+	regulators-1 {
+		compatible = "qcom,rpm-pmi8994-regulators";
+
+		vph_pwr_bbyp: boost-bypass {
+			regulator-name = "vph_pwr_bbyp";
+			regulator-min-microvolt = <3150000>;
+			regulator-max-microvolt = <3600000>;
+		};
+	};
 };
 
 /*
@@ -1496,4 +1506,10 @@
 		clocks = <&rpmcc RPM_SMD_CE1_CLK>;
 		clock-names = "ce1_clk";
 	};
+};
+
+/* G0345D PMI8994 dual-tone rear flash/torch LED (@0xd300 on pmic@3). */
+&pmi8994_flash {
+	vdd-supply = <&vph_pwr_bbyp>;
+	status = "okay";
 };
