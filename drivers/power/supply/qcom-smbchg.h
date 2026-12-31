@@ -153,6 +153,21 @@
 
 /* USB_CHGPTH_APSD_CFG bits */
 #define USB_CHGPTH_APSD_EN		BIT(0)
+#define USB_CHGPTH_HVDCP_EN		BIT(3)
+#define USB_CHGPTH_HVDCP_SEL_MASK	GENMASK(5, 4)
+#define USB_CHGPTH_HVDCP_SEL_5V		0x00
+#define USB_CHGPTH_HVDCP_SEL_9V		0x10
+
+/* USB_CHGPTH_USBIN_CHGR_CFG bits */
+#define USB_CHGPTH_ADAPTER_MASK		GENMASK(2, 0)
+#define USB_CHGPTH_ADAPTER_5V_9V_UNREG	0x05
+
+/* USB_CHGPTH_CMD_HVDCP_1 bits */
+#define USB_CHGPTH_FORCE_HVDCP_2P0	BIT(3)
+
+/* USB_CHGPTH_USBIN_HVDCP_STS bits */
+#define USB_CHGPTH_HVDCP_SEL_BIT	BIT(4)
+#define USB_CHGPTH_HVDCP_SEL_9V_BIT	BIT(1)
 
 /* MISC_IDEV_STS bits */
 #define FMB_STS_MASK			GENMASK(3, 0)
@@ -249,6 +264,7 @@ struct smbchg_chip {
 
 	spinlock_t sec_access_lock;
 	struct work_struct otg_reset_work;
+	struct delayed_work hvdcp_det_work;
 
 	const struct smbchg_data *data;
 

@@ -948,6 +948,45 @@ static irqreturn_t smbchg_handle_batt_presence(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static void smbchg_hvdcp_det_work(struct work_struct *work)
+{
+	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
+						hvdcp_det_work.work);
+	unsigned int hvdcp = 0, input = 0, cfg = 0;
+	int ret;
+
+	regmap_read(chip->regmap,
+		    chip->base + SMBCHG_USB_CHGPTH_USBIN_HVDCP_STS, &hvdcp);
+	regmap_read(chip->regmap,
+		    chip->base + SMBCHG_USB_CHGPTH_INPUT_STS, &input);
+	regmap_read(chip->regmap,
+		    chip->base + SMBCHG_USB_CHGPTH_CFG, &cfg);
+
+	/*
+	 * PMI8994/PMI8996 HVDCP: bit4 reports a high-voltage DCP is selected
+	 * and bit1 reports the 9V output has been negotiated.  If 9V is
+	 * active, cap the input current at 1.5A (13.5W) as the stock
+	 * qpnp-smbcharger driver does for HVDCP 2.0.
+	 */
+	dev_info(chip->dev,
+		 "HVDCP status: hvdcp_sts=0x%02x input_sts=0x%02x cfg=0x%02x\n",
+		 hvdcp, input, cfg);
+
+	if ((hvdcp & USB_CHGPTH_HVDCP_SEL_9V_BIT) &&
+	    (hvdcp & USB_CHGPTH_HVDCP_SEL_BIT)) {
+		ret = smbchg_usb_set_ilim(chip, 1500000);
+		if (ret < 0)
+			dev_err(chip->dev,
+				"Failed to cap HVDCP input current: %pe\n",
+				ERR_PTR(ret));
+		else
+			dev_info(chip->dev,
+				 "9V HVDCP active, input current limit set to %duA\n",
+				 ret);
+		power_supply_changed(chip->usb_psy);
+	}
+}
+
 static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 {
 	struct smbchg_chip *chip = data;
@@ -956,9 +995,13 @@ static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 	int ret;
 
 	usb_present = smbchg_usb_is_present(chip);
-	dev_dbg(chip->dev, "USB %spresent\n", usb_present ? "" : "not ");
+	dev_info(chip->dev, "USB %spresent\n", usb_present ? "" : "not ");
 
 	usb_type = smbchg_usb_get_type(chip);
+	dev_info(chip->dev, "USB source type: %d\n", usb_type);
+
+	if (!usb_present)
+		cancel_delayed_work(&chip->hvdcp_det_work);
 
 	/*
 	 * Prepare for running AICL to find a suitable input current
@@ -985,6 +1028,10 @@ static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
 				ERR_PTR(ret));
 			return IRQ_NONE;
 		}
+
+		/* Let the charger finish HVDCP negotiation, then check 9V status. */
+		schedule_delayed_work(&chip->hvdcp_det_work,
+				      msecs_to_jiffies(2500));
 	} else if (usb_present && usb_type == POWER_SUPPLY_USB_TYPE_SDP) {
 		/*
 		 * The PMIC starts in limited-current SDP mode (100 mA), which
@@ -1510,6 +1557,29 @@ static int smbchg_init(struct smbchg_chip *chip)
 		return ret;
 	}
 
+	/*
+	 * Enable HVDCP (Quick Charge 2.0) negotiation and allow 5V-to-9V
+	 * adapter selection, matching the stock qpnp-smbcharger setup.
+	 */
+	ret = qcom_pmic_sec_masked_write(
+		chip->regmap, chip->base + SMBCHG_USB_CHGPTH_CFG,
+		USB_CHGPTH_HVDCP_EN | USB_CHGPTH_HVDCP_SEL_MASK,
+		USB_CHGPTH_HVDCP_EN | USB_CHGPTH_HVDCP_SEL_9V);
+	if (ret) {
+		dev_err(chip->dev, "Failed to enable HVDCP: %pe\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+
+	ret = qcom_pmic_sec_masked_write(
+		chip->regmap, chip->base + SMBCHG_USB_CHGPTH_USBIN_CHGR_CFG,
+		USB_CHGPTH_ADAPTER_MASK, USB_CHGPTH_ADAPTER_5V_9V_UNREG);
+	if (ret) {
+		dev_err(chip->dev, "Failed to set HVDCP adapter allowance: %pe\n",
+			ERR_PTR(ret));
+		return ret;
+	}
+
 	/* Enable periodic AICL rerun on the USB charge path */
 	ret = qcom_pmic_sec_masked_write(chip->regmap,
 					 chip->base + SMBCHG_MISC_TRIM_OPT_15_8,
@@ -1557,6 +1627,7 @@ static int smbchg_probe(struct platform_device *pdev)
 
 	spin_lock_init(&chip->sec_access_lock);
 	INIT_WORK(&chip->otg_reset_work, smbchg_otg_reset_worker);
+	INIT_DELAYED_WORK(&chip->hvdcp_det_work, smbchg_hvdcp_det_work);
 
 	/* Initialize OTG regulator */
 	chip->otg_rdesc.id = -1;
@@ -1669,6 +1740,7 @@ static void smbchg_remove(struct platform_device *pdev)
 {
 	struct smbchg_chip *chip = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&chip->hvdcp_det_work);
 	smbchg_usb_enable(chip, false);
 	smbchg_charging_enable(chip, false);
 }
