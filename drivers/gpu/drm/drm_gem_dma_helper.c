@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <asm/cacheflush.h>
 
 #include <drm/drm.h>
 #include <drm/drm_device.h>
@@ -47,6 +48,41 @@
  * drm_gem_dma_vmap()). These helpers perform the necessary type conversion.
  */
 
+/*
+ * DMA GEM objects with map_noncoherent set are backed by cacheable memory
+ * (dma_alloc_noncoherent) and mapped cacheable to userspace.  Since devices
+ * access the memory non-coherently, userspace brackets CPU access with
+ * DMA_BUF_IOCTL_SYNC; begin_cpu_access invalidates stale CPU lines before a
+ * CPU read and end_cpu_access cleans CPU writes before device access.
+ */
+static int drm_gem_dma_begin_cpu_access(struct drm_gem_object *obj,
+					enum dma_data_direction direction)
+{
+	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(obj);
+	unsigned long start, end;
+
+	if (!dma_obj->map_noncoherent || !dma_obj->vaddr)
+		return 0;
+	start = (unsigned long)dma_obj->vaddr;
+	end = start + obj->size;
+	dcache_inval_poc(start, end);
+	return 0;
+}
+
+static int drm_gem_dma_end_cpu_access(struct drm_gem_object *obj,
+				      enum dma_data_direction direction)
+{
+	struct drm_gem_dma_object *dma_obj = to_drm_gem_dma_obj(obj);
+	unsigned long start, end;
+
+	if (!dma_obj->map_noncoherent || !dma_obj->vaddr)
+		return 0;
+	start = (unsigned long)dma_obj->vaddr;
+	end = start + obj->size;
+	dcache_clean_poc(start, end);
+	return 0;
+}
+
 static const struct drm_gem_object_funcs drm_gem_dma_default_funcs = {
 	.free = drm_gem_dma_object_free,
 	.print_info = drm_gem_dma_object_print_info,
@@ -54,6 +90,8 @@ static const struct drm_gem_object_funcs drm_gem_dma_default_funcs = {
 	.vmap = drm_gem_dma_object_vmap,
 	.mmap = drm_gem_dma_object_mmap,
 	.vm_ops = &drm_gem_dma_vm_ops,
+	.begin_cpu_access = drm_gem_dma_begin_cpu_access,
+	.end_cpu_access = drm_gem_dma_end_cpu_access,
 };
 
 /**

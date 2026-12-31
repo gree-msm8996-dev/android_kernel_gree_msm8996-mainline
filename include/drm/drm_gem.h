@@ -182,6 +182,26 @@ struct drm_gem_object_funcs {
 	void (*vunmap)(struct drm_gem_object *obj, struct iosys_map *map);
 
 	/**
+	 * @begin_cpu_access:
+	 *
+	 * Optional cache maintenance called before CPU access to an exported
+	 * dma-buf (DMA_BUF_IOCTL_SYNC start), for drivers whose CPU mappings
+	 * are cacheable while devices access the backing store non-coherently.
+	 */
+	int (*begin_cpu_access)(struct drm_gem_object *obj,
+				enum dma_data_direction direction);
+
+	/**
+	 * @end_cpu_access:
+	 *
+	 * Optional cache maintenance called after CPU access to an exported
+	 * dma-buf (DMA_BUF_IOCTL_SYNC end). Flushes CPU writes to the point of
+	 * coherency before devices read the buffer.
+	 */
+	int (*end_cpu_access)(struct drm_gem_object *obj,
+			      enum dma_data_direction direction);
+
+	/**
 	 * @mmap:
 	 *
 	 * Handle mmap() of the gem object, setup vma accordingly.

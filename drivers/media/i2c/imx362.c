@@ -471,7 +471,7 @@ struct imx362_mode {
 	u32 num_regs;
 };
 
-#define IMX362_MODE(_w, _h, _hts, _vts, _rate, _lf, _left, _top, _regs) \
+#define IMX362_MODE(_w, _h, _cw, _ch, _hts, _vts, _rate, _lf, _left, _top, _regs) \
 	{ \
 		.width = _w, \
 		.height = _h, \
@@ -483,30 +483,35 @@ struct imx362_mode {
 		.crop = { \
 			.left = _left, \
 			.top = _top, \
-			.width = _w, \
-			.height = _h, \
+			.width = _cw, \
+			.height = _ch, \
 		}, \
 		.regs = _regs, \
 		.num_regs = ARRAY_SIZE(_regs), \
 	}
 
+/*
+ * The crop rectangle is expressed in V4L2 pixel-array coordinates, covering
+ * the physical sensor area that produces the (possibly binned) output.  This
+ * is what userspace uses to align calibration data such as LSC grids.
+ */
 static const struct imx362_mode imx362_modes[] = {
-	IMX362_MODE(4032, 3024, 8952, 3120, 420000000,
+	IMX362_MODE(4032, 3024, 4032, 3024, 8952, 3120, 420000000,
 		    IMX362_LINK_FREQ_660MHZ, 0, 0,
 		    imx362_4032x3024_15fps_regs),
-	IMX362_MODE(4032, 2272, 5856, 2390, 420000000,
+	IMX362_MODE(4032, 2272, 4032, 2272, 5856, 2390, 420000000,
 		    IMX362_LINK_FREQ_1026MHZ, 0, 376,
 		    imx362_4032x2272_30fps_regs),
-	IMX362_MODE(2016, 1512, 5400, 1556, 504000000,
+	IMX362_MODE(2016, 1512, 4032, 3024, 5400, 1556, 504000000,
 		    IMX362_LINK_FREQ_573MHZ, 0, 0,
 		    imx362_2016x1512_30fps_regs),
-	IMX362_MODE(1920, 1080, 5400, 1296, 420000000,
+	IMX362_MODE(1920, 1080, 3840, 2160, 5400, 1296, 420000000,
 		    IMX362_LINK_FREQ_573MHZ, 96, 432,
 		    imx362_1920x1080_30fps_regs),
-	IMX362_MODE(4032, 3024, 8928, 3136, 420000000,
+	IMX362_MODE(4032, 3024, 4032, 3024, 8928, 3136, 420000000,
 		    IMX362_LINK_FREQ_660MHZ, 0, 0,
 		    imx362_4032x3024_alt_regs),
-	IMX362_MODE(4032, 2016, 8928, 2390, 322000000,
+	IMX362_MODE(4032, 2016, 4032, 2016, 8928, 2390, 322000000,
 		    IMX362_LINK_FREQ_573MHZ, 0, 504,
 		    imx362_4032x2016_15fps_regs),
 };

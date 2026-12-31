@@ -326,7 +326,7 @@ struct imx268_mode {
 	u32 num_regs;
 };
 
-#define IMX268_MODE(_w, _h, _hts, _vts, _rate, _lf, _left, _top, _regs) \
+#define IMX268_MODE(_w, _h, _cw, _ch, _hts, _vts, _rate, _lf, _left, _top, _regs) \
 	{ \
 		.width = _w, \
 		.height = _h, \
@@ -338,18 +338,19 @@ struct imx268_mode {
 		.crop = { \
 			.left = _left, \
 			.top = _top, \
-			.width = _w, \
-			.height = _h, \
+			.width = _cw, \
+			.height = _ch, \
 		}, \
 		.regs = _regs, \
 		.num_regs = ARRAY_SIZE(_regs), \
 	}
 
+/* Crop is in V4L2 pixel-array coordinates (2x2 binned mode covers the full array). */
 static const struct imx268_mode imx268_modes[] = {
-	IMX268_MODE(3872, 2192, 4200, 2376, 295200000,
+	IMX268_MODE(3872, 2192, 3872, 2192, 4200, 2376, 295200000,
 		    IMX268_LINK_FREQ_369MHZ, 0, 0,
 		    imx268_3872x2192_30fps_regs),
-	IMX268_MODE(1932, 1096, 4032, 1160, 280800000,
+	IMX268_MODE(1932, 1096, 3872, 2192, 4032, 1160, 280800000,
 		    IMX268_LINK_FREQ_351MHZ, 0, 0,
 		    imx268_1932x1096_60fps_regs),
 };

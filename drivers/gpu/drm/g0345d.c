@@ -168,6 +168,25 @@ static const struct drm_mode_config_funcs cfg={
  .fb_create=drm_gem_fb_create,.atomic_check=drm_atomic_helper_check,.atomic_commit=guarded_commit,
 };
 DEFINE_DRM_GEM_DMA_FOPS(fops);
+/*
+ * Gralloc dumb buffers on this handoff device are shared between the CPU
+ * (libcamera preview scaling/metering, Venus encoder input conversion) and
+ * non-coherent DMA masters (GPU, display, Venus).  Allocate them from
+ * cacheable memory (dma_alloc_noncoherent) and map them cacheable; the CPU
+ * cache is maintained through the dma-buf begin/end_cpu_access callbacks
+ * when clients bracket CPU access with DMA_BUF_IOCTL_SYNC.
+ */
+static struct drm_gem_object *g0345d_gem_create_object(struct drm_device *drm,
+						       size_t size)
+{
+	struct drm_gem_dma_object *dma_obj;
+
+	dma_obj = kzalloc(sizeof(*dma_obj), GFP_KERNEL);
+	if (!dma_obj)
+		return ERR_PTR(-ENOMEM);
+	dma_obj->map_noncoherent = true;
+	return &dma_obj->base;
+}
 static const struct drm_driver drv={
  .driver_features=DRIVER_MODESET|DRIVER_GEM|DRIVER_ATOMIC|DRIVER_RENDER,
  /* Keep the DRM name matching minigbm's generic linear dumb-buffer backend
@@ -175,6 +194,7 @@ static const struct drm_driver drv={
  * handoff device instead of the GEM-specific MSM ioctls. */
  .name="vkms",.desc="MDP5 fixed DSI handoff",.major=1,.fops=&fops,
  .dumb_create=drm_gem_dma_dumb_create,
+ .gem_create_object=g0345d_gem_create_object,
 };
 static bool g0345d_drm_registered;
 bool g0345d_kms_registered(void)
