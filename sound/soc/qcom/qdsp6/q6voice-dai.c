@@ -183,6 +183,34 @@ static int q6voice_put_volte_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl
 	return 1;
 }
 
+static int q6voice_get_rx_gain(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = kcontrol->private_data;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+
+	ucontrol->value.integer.value[0] = q6voice_get_rx_volume_step(v);
+	return 0;
+}
+
+static int q6voice_put_rx_gain(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *c = kcontrol->private_data;
+	struct q6voice *v = snd_soc_component_get_drvdata(c);
+	long val = ucontrol->value.integer.value[0];
+
+	if (val < 0 || val > 5)
+		return -EINVAL;
+
+	return q6voice_set_rx_volume_step(v, val, 20);
+}
+
+static const struct snd_kcontrol_new q6voice_dai_controls[] = {
+	SOC_SINGLE_EXT("Voice Rx Gain", SND_SOC_NOPM, 0, 5, 0,
+		       q6voice_get_rx_gain, q6voice_put_rx_gain),
+};
+
 static const struct snd_kcontrol_new volte_tx_mixer_controls[] = {
 	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, 1, 1, 0,
 		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
@@ -336,6 +364,8 @@ static const struct snd_soc_component_driver q6voice_dai_component = {
 	.num_dapm_widgets = ARRAY_SIZE(q6voice_dapm_widgets),
 	.dapm_routes = q6voice_dapm_routes,
 	.num_dapm_routes = ARRAY_SIZE(q6voice_dapm_routes),
+	.controls = q6voice_dai_controls,
+	.num_controls = ARRAY_SIZE(q6voice_dai_controls),
 	.read = q6voice_reg_read,
 	.write = q6voice_reg_write,
 

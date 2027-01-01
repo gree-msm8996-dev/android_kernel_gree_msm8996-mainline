@@ -21,6 +21,7 @@
 #define Q6VOICE_DSP_SID		1
 #define VSS_IMEMORY_CMD_MAP_PHYSICAL			0x00011334
 #define VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA	0x0001307D
+#define VSS_ISTREAM_CMD_DEREGISTER_STATIC_CALIBRATION_DATA	0x0001307E
 #define VSS_IVOCPROC_CMD_REGISTER_STATIC_CALIBRATION_DATA	0x00013079
 #define VSS_IVOCPROC_CMD_REGISTER_DYNAMIC_CALIBRATION_DATA	0x0001307B
 #define VSS_ISTREAM_CMD_REGISTER_CALIBRATION_DATA_V2	0x00011369
@@ -103,6 +104,7 @@ struct q6voice_path_runtime {
 	u32 tx_topo;
 	u32 rx_topo;
 	bool v3;
+	bool cvs_cal_registered;
 	int cal_profile;
 };
 
@@ -119,6 +121,7 @@ struct q6voice_path {
 struct q6voice {
 	struct device *dev;
 	struct q6voice_path paths[Q6VOICE_PATH_COUNT];
+	u32 rx_volume_step;
 
 	/* Calibration buffers mapped into the ADSP over the MVM session. */
 	struct q6voice_cal_profile cal_profiles[2]; /* handset, speaker */
@@ -441,6 +444,7 @@ static int q6voice_deregister_cvp_calibration(struct q6voice *v,
 }
 
 static void q6voice_register_calibration(struct q6voice *v,
+					 struct q6voice_path_runtime *runtime,
 					 struct q6voice_cal_profile *profile,
 					 struct q6voice_session *mvm,
 					 struct q6voice_session *cvs,
@@ -458,16 +462,31 @@ static void q6voice_register_calibration(struct q6voice *v,
 	}
 
 	/* Same order as stock voice_setup_vocproc(). CVS calibration is
-	 * common to all devices and is only registered once per session. */
-	ret = q6voice_cvp_register_cal(cvs,
-				       VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA,
-				       &blocks[Q6VOICE_CAL_CVS],
-				       q6voice_cal_static_col,
-				       sizeof(q6voice_cal_static_col));
-	if (ret)
-		dev_warn(v->dev, "CVS calibration register failed: %d\n", ret);
+	 * common to all devices and is only registered once per session;
+	 * de-register it before destroying that session as downstream does. */
+	if (!runtime->cvs_cal_registered) {
+		ret = q6voice_cvp_register_cal(cvs,
+					       VSS_ISTREAM_CMD_REGISTER_STATIC_CALIBRATION_DATA,
+					       &blocks[Q6VOICE_CAL_CVS],
+					       q6voice_cal_static_col,
+					       sizeof(q6voice_cal_static_col));
+		if (ret)
+			dev_warn(v->dev, "CVS calibration register failed: %d\n", ret);
+		else
+			runtime->cvs_cal_registered = true;
+	}
 
 	q6voice_register_cvp_calibration(v, profile, mvm, cvp);
+}
+
+static int q6voice_deregister_cvs_calibration(struct q6voice_session *cvs)
+{
+	struct apr_pkt cmd;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_ISTREAM_CMD_DEREGISTER_STATIC_CALIBRATION_DATA;
+	return q6voice_common_send(cvs, &cmd.hdr);
 }
 
 static int q6voice_path_start(struct q6voice_path *p)
@@ -592,7 +611,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 		p->runtime->v3 = tries[i].v3;
 	}
 	p->runtime->cal_profile = (p->rx_port == QUATERNARY_MI2S_RX) ? 1 : 0;
-	q6voice_register_calibration(p->v,
+	q6voice_register_calibration(p->v, p->runtime,
 				     &p->v->cal_profiles[p->runtime->cal_profile],
 				     mvm, cvs, cvp);
 
@@ -611,7 +630,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 
 	/* Like downstream, configure RX volume and unmute TX before the
 	 * modem-controlled voice stream is started. */
-	ret = q6cvp_set_rx_volume_step(cvp, 0, 20);
+	ret = q6cvp_set_rx_volume_step(cvp, READ_ONCE(p->v->rx_volume_step), 20);
 	if (ret)
 		dev_warn(dev, "q6voice: CVP RX volume step failed: %d\n", ret);
 
@@ -696,7 +715,17 @@ static void q6voice_path_stop(struct q6voice_path *p)
 static void q6voice_path_release_sessions(struct q6voice_path *p)
 {
 	struct q6voice_path_runtime *runtime = p->runtime;
+	struct q6voice_session *cvs = runtime->sessions[Q6VOICE_SERVICE_CVS];
 	enum q6voice_service_type svc;
+	int ret;
+
+	if (runtime->cvs_cal_registered && cvs) {
+		ret = q6voice_deregister_cvs_calibration(cvs);
+		if (ret)
+			dev_warn(p->v->dev, "q6voice: CVS calibration dereg failed: %d\n",
+				 ret);
+		runtime->cvs_cal_registered = false;
+	}
 
 	for (svc = 0; svc < Q6VOICE_SERVICE_COUNT; ++svc) {
 		if (runtime->sessions[svc]) {
@@ -889,6 +918,8 @@ int q6voice_update_ports(struct q6voice *v, enum q6voice_path_type path)
 
 		if (cvs)
 			q6cvs_set_tx_mute(cvs, false);
+		q6cvp_set_rx_volume_step(cvp,
+					 READ_ONCE(v->rx_volume_step), 20);
 	}
 
 	rt->tx_afe_port = tx_port;
@@ -899,6 +930,37 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6voice_update_ports);
+
+int q6voice_set_rx_volume_step(struct q6voice *v, u32 step, u16 ramp_ms)
+{
+	int ret = 0;
+	int i;
+
+	if (step > 5)
+		return -EINVAL;
+
+	WRITE_ONCE(v->rx_volume_step, step);
+	for (i = 0; i < Q6VOICE_PATH_COUNT; i++) {
+		struct q6voice_path *p = &v->paths[i];
+		struct q6voice_session *cvp;
+
+		mutex_lock(&p->lock);
+		if (p->runtime) {
+			cvp = p->runtime->sessions[Q6VOICE_SERVICE_CVP];
+			if (cvp)
+				ret = q6cvp_set_rx_volume_step(cvp, step, ramp_ms);
+		}
+		mutex_unlock(&p->lock);
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6voice_set_rx_volume_step);
+
+u32 q6voice_get_rx_volume_step(struct q6voice *v)
+{
+	return READ_ONCE(v->rx_volume_step);
+}
+EXPORT_SYMBOL_GPL(q6voice_get_rx_volume_step);
 
 int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 		     bool capture)
