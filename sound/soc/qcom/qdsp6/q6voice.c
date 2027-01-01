@@ -462,6 +462,7 @@ static int q6voice_path_start(struct q6voice_path *p)
 			u32 tx_topo;
 			u32 rx_topo;
 		} tries[] = {
+			{ "V3-G0345D",         true,  false, Q6CVP_TOPO_TX_G0345D,   Q6CVP_TOPO_RX_G0345D },
 			{ "V3-DEFAULT",        true,  false, Q6CVP_TOPO_TX_SM_ECNS, Q6CVP_TOPO_RX_DEFAULT },
 			{ "V3-DEFAULT-SETDEV", true,  true,  Q6CVP_TOPO_TX_SM_ECNS, Q6CVP_TOPO_RX_DEFAULT },
 			{ "V3-NONE",           true,  false, Q6CVP_TOPO_NONE,       Q6CVP_TOPO_NONE },
@@ -494,6 +495,20 @@ static int q6voice_path_start(struct q6voice_path *p)
 				err = q6cvp_set_dev_channels(cand, 1, 1);
 				if (err)
 					dev_warn(dev, "CVP %s set dev channels failed: %d\n",
+						 tries[i].label, err);
+				/*
+				 * G0345D ADSP reports CVD 2.3.0. Stock voice.c sends
+				 * endpoint media format for both ports after device
+				 * channels and before topology commit; without the TX
+				 * format the uplink vocproc stays silent.
+				 */
+				err = q6cvp_send_media_format(cand, rx_port, false, 1, 48000);
+				if (err)
+					dev_warn(dev, "CVP %s RX media format failed: %d\n",
+						 tries[i].label, err);
+				err = q6cvp_send_media_format(cand, tx_port, true, 1, 48000);
+				if (err)
+					dev_warn(dev, "CVP %s TX media format failed: %d\n",
 						 tries[i].label, err);
 				err = q6cvp_topology_commit(cand);
 				if (err) {
