@@ -19,6 +19,7 @@
 #include <linux/phy/phy.h>
 #include <linux/usb/of.h>
 #include <linux/reset.h>
+#include <linux/regulator/consumer.h>
 #include <linux/iopoll.h>
 #include <linux/usb/hcd.h>
 #include <linux/usb.h>
@@ -84,6 +85,8 @@ struct dwc3_qcom {
 	struct extcon_dev	*host_edev;
 	struct notifier_block	vbus_nb;
 	struct notifier_block	host_nb;
+	struct regulator	*vbus_reg;
+	bool			vbus_on;
 
 	enum usb_dr_mode	mode;
 	bool			select_utmi_clk;
@@ -144,13 +147,35 @@ static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
 	return NOTIFY_DONE;
 }
 
+static void dwc3_qcom_set_otg_vbus(struct dwc3_qcom *qcom, bool on)
+{
+	int ret;
+
+	if (!qcom->vbus_reg || qcom->vbus_on == on)
+		return;
+
+	if (on) {
+		ret = regulator_enable(qcom->vbus_reg);
+		if (ret) {
+			dev_err(qcom->dev, "failed to enable OTG VBUS: %d\n", ret);
+			return;
+		}
+	} else {
+		regulator_disable(qcom->vbus_reg);
+	}
+	qcom->vbus_on = on;
+	dev_info(qcom->dev, "OTG VBUS %s\n", on ? "enabled" : "disabled");
+}
+
 static int dwc3_qcom_host_notifier(struct notifier_block *nb,
 				   unsigned long event, void *ptr)
 {
 	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, host_nb);
 
-	/* disable vbus override in host mode */
+	/* Disable the device-mode VBUS override in host mode and power the
+	 * 5V OTG boost for downstream devices. */
 	dwc3_qcom_vbus_override_enable(qcom, !event);
+	dwc3_qcom_set_otg_vbus(qcom, event);
 	qcom->mode = event ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
 
 	return NOTIFY_DONE;
@@ -171,6 +196,10 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 				     "Failed to get extcon\n");
 
 	qcom->vbus_nb.notifier_call = dwc3_qcom_vbus_notifier;
+
+	qcom->vbus_reg = devm_regulator_get_optional(dev, "vbus");
+	if (IS_ERR(qcom->vbus_reg))
+		qcom->vbus_reg = NULL;
 
 	qcom->host_edev = extcon_get_edev_by_phandle(dev, 1);
 	if (IS_ERR(qcom->host_edev))
@@ -200,8 +229,10 @@ static int dwc3_qcom_register_extcon(struct dwc3_qcom *qcom)
 	if (extcon_get_state(qcom->edev, EXTCON_USB) ||
 	    !extcon_get_state(host_edev, EXTCON_USB_HOST))
 		dwc3_qcom_vbus_notifier(&qcom->vbus_nb, true, qcom->edev);
-	else
+	else {
 		dwc3_qcom_vbus_notifier(&qcom->vbus_nb, false, qcom->edev);
+		dwc3_qcom_host_notifier(&qcom->host_nb, true, host_edev);
+	}
 
 	return 0;
 }

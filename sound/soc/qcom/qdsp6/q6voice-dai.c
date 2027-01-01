@@ -214,9 +214,18 @@ static const struct snd_kcontrol_new q6voice_dai_controls[] = {
 static const struct snd_kcontrol_new volte_tx_mixer_controls[] = {
 	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, 1, 1, 0,
 		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
+	SOC_SINGLE_EXT("PRIMARY_PCM_TX", PRIMARY_PCM_TX, 1, 1, 0,
+		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
 	SOC_SINGLE_EXT("QUAT_MI2S_TX", QUATERNARY_MI2S_TX, 1, 1, 0,
 		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
 	SOC_SINGLE_EXT("SLIMBUS_0_TX", SLIMBUS_0_TX, 1, 1, 0,
+		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
+};
+
+static const struct snd_kcontrol_new primary_pcm_rx_mixer_controls[] = {
+	SOC_SINGLE_EXT("CS-Voice", PRIMARY_PCM_RX, 0, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("VoLTE", PRIMARY_PCM_RX, 0, 1, 0,
 		       q6voice_get_volte_mixer, q6voice_put_volte_mixer),
 };
 
@@ -229,6 +238,8 @@ static const struct snd_kcontrol_new slimbus_6_rx_mixer_controls[] = {
 
 static const struct snd_kcontrol_new voice_tx_mixer_controls[] = {
 	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX, 1, 1, 0,
+		       q6voice_get_mixer, q6voice_put_mixer),
+	SOC_SINGLE_EXT("PRIMARY_PCM_TX", PRIMARY_PCM_TX, 1, 1, 0,
 		       q6voice_get_mixer, q6voice_put_mixer),
 	SOC_SINGLE_EXT("SEC_MI2S_TX", SECONDARY_MI2S_TX, 1, 1, 0,
 		       q6voice_get_mixer, q6voice_put_mixer),
@@ -303,6 +314,9 @@ static const struct snd_soc_dapm_widget q6voice_dapm_widgets[] = {
 	SND_SOC_DAPM_MIXER("SLIMBUS_6_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
 			   slimbus_6_rx_mixer_controls,
 			   ARRAY_SIZE(slimbus_6_rx_mixer_controls)),
+	SND_SOC_DAPM_MIXER("PRIMARY_PCM_RX Voice Mixer", SND_SOC_NOPM, 0, 0,
+			   primary_pcm_rx_mixer_controls,
+			   ARRAY_SIZE(primary_pcm_rx_mixer_controls)),
 	SND_SOC_DAPM_AIF_IN("VoLTE_DL1", "VoLTE Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_AIF_OUT("VoLTE_UL1", "VoLTE Capture", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_MIXER("VoLTE Capture Mixer", SND_SOC_NOPM, 0, 0,
@@ -317,6 +331,7 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "CS-Voice Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"QUIN_MI2S_TX",	"QUIN_MI2S_TX" },
 	{ "CS-Voice Capture Mixer",	"SLIMBUS_0_TX",	"SLIMBUS_0_TX" },
+	{ "CS-Voice Capture Mixer",	"PRIMARY_PCM_TX", "PRIMARY_PCM_TX" },
 	{ "CS-VOICE_UL1",		NULL,		"CS-Voice Capture Mixer" },
 
 	{ "PRI_MI2S_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
@@ -336,9 +351,13 @@ static const struct snd_soc_dapm_route q6voice_dapm_routes[] = {
 	{ "SLIMBUS_6_RX",		NULL,		"SLIMBUS_6_RX Voice Mixer" },
 	{ "QUAT_MI2S_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
 	{ "SLIMBUS_0_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "PRIMARY_PCM_RX Voice Mixer",	"CS-Voice",	"CS-VOICE_DL1" },
+	{ "PRIMARY_PCM_RX Voice Mixer",	"VoLTE",	"VoLTE_DL1" },
+	{ "PRIMARY_PCM_RX",		NULL,		"PRIMARY_PCM_RX Voice Mixer" },
 	{ "VoLTE Capture Mixer",	"PRI_MI2S_TX",	"PRI_MI2S_TX" },
 	{ "VoLTE Capture Mixer",	"QUAT_MI2S_TX",	"QUAT_MI2S_TX" },
 	{ "VoLTE Capture Mixer",	"SLIMBUS_0_TX",	"SLIMBUS_0_TX" },
+	{ "VoLTE Capture Mixer",	"PRIMARY_PCM_TX", "PRIMARY_PCM_TX" },
 	{ "VoLTE_UL1",		NULL,		"VoLTE Capture Mixer" },
 };
 

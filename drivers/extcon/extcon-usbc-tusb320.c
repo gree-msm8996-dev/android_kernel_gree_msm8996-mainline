@@ -18,6 +18,10 @@
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/role.h>
 #include <linux/irq.h>
+#include <linux/gpio/consumer.h>
+#include <linux/regulator/consumer.h>
+#include <linux/delay.h>
+#include <linux/sysfs.h>
 
 #define TUSB320_REG8				0x8
 #define TUSB320_REG8_CURRENT_MODE_ADVERTISE	GENMASK(7, 6)
@@ -83,6 +87,21 @@ struct tusb320_priv {
 	enum typec_pwr_opmode pwr_opmode;
 	struct fwnode_handle *connector_fwnode;
 	struct usb_role_switch *role_sw;
+
+	/* G0345D board-level Type-C/analog-audio switches (optional). */
+	struct gpio_desc *enable_gpio;
+	struct gpio_desc *select_gpio;
+	struct gpio_desc *enable_analog_gpio;
+	struct gpio_desc *enable_digital_gpio;
+	struct gpio_desc *select_da_mic_gpio;
+	struct gpio_desc *select_cc1_gpio;
+	struct gpio_desc *select_cc2_gpio;
+	struct regulator *avdd;
+	struct regulator *vbus;
+	bool audio_accessory;
+	bool avdd_active;
+	struct typec_partner *partner;
+	enum typec_accessory partner_accessory;
 };
 
 static const char * const tusb_attached_states[] = {
@@ -97,6 +116,51 @@ static const unsigned int tusb320_extcon_cable[] = {
 	EXTCON_USB_HOST,
 	EXTCON_NONE,
 };
+
+static void tusb320_board_apply(struct tusb320_priv *priv, u8 reg9, u8 reg8)
+{
+	int state = FIELD_GET(TUSB320_REG9_ATTACHED_STATE, reg9);
+	bool ori = reg9 & TUSB320_REG9_CABLE_DIRECTION;
+	int accessory = FIELD_GET(TUSB320_REG8_ACCESSORY_CONNECTED, reg8);
+	bool attached = state != TUSB320_ATTACHED_STATE_NONE;
+	bool audio = attached && state == TUSB320_ATTACHED_STATE_ACC &&
+		     (accessory == TUSB320_REG8_ACCESSORY_CONNECTED_AUDIO ||
+		      accessory == TUSB320_REG8_ACCESSORY_CONNECTED_ACHRG);
+
+	priv->audio_accessory = audio;
+
+	if (!priv->enable_gpio)
+		return;
+
+	/* Match stock G0345D board control: only the main USB switch enable
+	 * (TLMM47), orientation select (TLMM92) and the TUSB320 AVDD rail are
+	 * used.  The analog/digital audio accessory muxes are left alone so
+	 * that the bootloader-configured USB data path stays intact. */
+	if (attached) {
+		if (priv->avdd) {
+			if (!priv->avdd_active) {
+				regulator_enable(priv->avdd);
+				priv->avdd_active = true;
+			}
+		}
+		gpiod_direction_output(priv->enable_gpio, 1);
+		if (priv->select_gpio)
+			gpiod_direction_output(priv->select_gpio, ori ? 0 : 1);
+	} else {
+		gpiod_direction_input(priv->enable_gpio);
+		if (priv->select_gpio)
+			gpiod_direction_input(priv->select_gpio);
+	}
+}
+
+static ssize_t audio_accessory_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct tusb320_priv *priv = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%d\n", priv->audio_accessory ? 1 : 0);
+}
+static DEVICE_ATTR_RO(audio_accessory);
 
 static int tusb320_check_signature(struct tusb320_priv *priv)
 {
@@ -301,6 +365,38 @@ static void tusb320_typec_irq_handler(struct tusb320_priv *priv, u8 reg9)
 	state = FIELD_GET(TUSB320_REG9_ATTACHED_STATE, reg9);
 	accessory = FIELD_GET(TUSB320_REG8_ACCESSORY_CONNECTED, reg8);
 
+	{
+		enum typec_accessory acc = TYPEC_ACCESSORY_NONE;
+		bool want_partner = state != TUSB320_ATTACHED_STATE_NONE;
+
+		if (state == TUSB320_ATTACHED_STATE_ACC) {
+			if (accessory == TUSB320_REG8_ACCESSORY_CONNECTED_AUDIO ||
+			    accessory == TUSB320_REG8_ACCESSORY_CONNECTED_ACHRG)
+				acc = TYPEC_ACCESSORY_AUDIO;
+			else if (accessory == TUSB320_REG8_ACCESSORY_CONNECTED_DBGDFP ||
+				 accessory == TUSB320_REG8_ACCESSORY_CONNECTED_DBGUFP)
+				acc = TYPEC_ACCESSORY_DEBUG;
+		}
+		if (priv->partner &&
+		    (!want_partner || priv->partner_accessory != acc)) {
+			typec_unregister_partner(priv->partner);
+			priv->partner = NULL;
+		}
+		if (want_partner && !priv->partner) {
+			struct typec_partner_desc desc = {
+				.accessory = acc,
+			};
+			priv->partner = typec_register_partner(port, &desc);
+			if (IS_ERR(priv->partner)) {
+				dev_warn(dev, "failed to register typec partner: %ld\n",
+					 PTR_ERR(priv->partner));
+				priv->partner = NULL;
+			} else {
+				priv->partner_accessory = acc;
+			}
+		}
+	}
+
 	switch (state) {
 	case TUSB320_ATTACHED_STATE_DFP:
 		typec_mode = TYPEC_MODE_USB2;
@@ -383,6 +479,13 @@ static irqreturn_t tusb320_state_update_handler(struct tusb320_priv *priv,
 
 	if (!force_update && !(reg & TUSB320_REG9_INTERRUPT_STATUS))
 		return IRQ_NONE;
+
+	{
+		unsigned int reg8 = 0;
+
+		if (!regmap_read(priv->regmap, TUSB320_REG8, &reg8))
+			tusb320_board_apply(priv, reg, reg8);
+	}
 
 	tusb320_extcon_irq_handler(priv, reg);
 
@@ -528,9 +631,30 @@ static int tusb320_probe(struct i2c_client *client)
 	if (IS_ERR(priv->regmap))
 		return PTR_ERR(priv->regmap);
 
-	ret = tusb320_check_signature(priv);
-	if (ret)
-		return ret;
+	if (of_device_is_compatible(client->dev.of_node, "ti,tusb320") ||
+	    of_device_is_compatible(client->dev.of_node, "ti,tusb320l")) {
+		ret = tusb320_check_signature(priv);
+		if (ret)
+			return ret;
+	}
+
+	priv->avdd = devm_regulator_get_optional(&client->dev, "avdd");
+	if (IS_ERR(priv->avdd))
+		priv->avdd = NULL;
+	priv->vbus = devm_regulator_get_optional(&client->dev, "vbus");
+	if (IS_ERR(priv->vbus))
+		priv->vbus = NULL;
+	priv->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_ASIS);
+	priv->select_gpio = devm_gpiod_get_optional(&client->dev, "select", GPIOD_ASIS);
+	if (priv->enable_gpio)
+		gpiod_direction_input(priv->enable_gpio);
+	if (priv->select_gpio)
+		gpiod_direction_input(priv->select_gpio);
+	if (priv->avdd) {
+		ret = regulator_set_voltage(priv->avdd, 3300000, 3300000);
+		if (ret)
+			dev_warn(priv->dev, "failed to set avdd 3.3V: %d\n", ret);
+	}
 
 	match_data = device_get_match_data(&client->dev);
 	if (!match_data)
@@ -577,22 +701,36 @@ static int tusb320_probe(struct i2c_client *client)
 					tusb320_irq_handler,
 					IRQF_ONESHOT | irq_trigger_type,
 					client->name, priv);
-	if (ret)
+	if (ret) {
 		tusb320_typec_remove(priv);
-
-	return ret;
+		return ret;
+	}
+	ret = sysfs_create_file(&client->dev.kobj, &dev_attr_audio_accessory.attr);
+	if (ret)
+		dev_warn(priv->dev, "failed to create audio_accessory sysfs: %d\n", ret);
+	return 0;
 }
 
 static void tusb320_remove(struct i2c_client *client)
 {
 	struct tusb320_priv *priv = i2c_get_clientdata(client);
 
+	sysfs_remove_file(&client->dev.kobj, &dev_attr_audio_accessory.attr);
+	if (priv->vbus)
+		regulator_disable(priv->vbus);
+	if (priv->avdd && priv->avdd_active)
+		regulator_disable(priv->avdd);
+	if (priv->partner) {
+		typec_unregister_partner(priv->partner);
+		priv->partner = NULL;
+	}
 	tusb320_typec_remove(priv);
 }
 
 static const struct of_device_id tusb320_extcon_dt_match[] = {
 	{ .compatible = "ti,tusb320", .data = &tusb320_ops, },
 	{ .compatible = "ti,tusb320l", .data = &tusb320l_ops, },
+	{ .compatible = "my,tusb320", .data = &tusb320_ops, },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, tusb320_extcon_dt_match);

@@ -26,6 +26,13 @@ static int apq8096_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 
+	if (cpu_dai->id == PRIMARY_PCM_RX || cpu_dai->id == PRIMARY_PCM_TX) {
+		rate->min = rate->max = 8000;
+		channels->min = channels->max = 1;
+		snd_mask_none(fmt);
+		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
+		return 0;
+	}
 	rate->min = rate->max = 48000;
 	/* Stock SLIM_0_RX/TX Channels=One; voice CVP expects 1ch devices. */
 	if (cpu_dai->id == SLIMBUS_0_RX || cpu_dai->id == SLIMBUS_0_TX)
@@ -48,7 +55,9 @@ static int msm_snd_hw_params(struct snd_pcm_substream *substream,
 	u32 rx_ch_cnt = 0, tx_ch_cnt = 0;
 	int ret = 0;
 
-	if (cpu_dai->id == QUATERNARY_MI2S_RX) return 0;
+	if (cpu_dai->id == QUATERNARY_MI2S_RX ||
+	    cpu_dai->id == PRIMARY_PCM_RX || cpu_dai->id == PRIMARY_PCM_TX)
+		return 0;
 	ret = snd_soc_dai_get_channel_map(codec_dai,
 				&tx_ch_cnt, tx_ch, &rx_ch_cnt, rx_ch);
 	if (ret != 0 && ret != -ENOTSUPP) {
@@ -117,7 +126,10 @@ static int apq8096_init(struct snd_soc_pcm_runtime *rtd)
 					    134, 135, 136, 137, 138, 139,
 					    140, 141, 142, 143};
 
-	if (snd_soc_rtd_to_cpu(rtd, 0)->id == QUATERNARY_MI2S_RX) return 0;
+	if (snd_soc_rtd_to_cpu(rtd, 0)->id == QUATERNARY_MI2S_RX ||
+	    snd_soc_rtd_to_cpu(rtd, 0)->id == PRIMARY_PCM_RX ||
+	    snd_soc_rtd_to_cpu(rtd, 0)->id == PRIMARY_PCM_TX)
+		return 0;
 	snd_soc_dai_set_channel_map(codec_dai, ARRAY_SIZE(tx_ch),
 					tx_ch, ARRAY_SIZE(rx_ch), rx_ch);
 

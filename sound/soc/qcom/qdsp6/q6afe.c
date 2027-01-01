@@ -77,6 +77,15 @@
 
 #define AFE_API_MINOR_VERSION_USB_AUDIO_CONFIG 0x1
 
+/* AUX PCM (primary PCM) interface used by the QCA6174 Bluetooth SCO link */
+#define AFE_PARAM_ID_PCM_CONFIG		0x0001020E
+#define AFE_API_VERSION_PCM_CONFIG	0x1
+#define AFE_PORT_PCM_AUX_MODE_PCM	0x0
+#define AFE_PORT_PCM_SYNC_SRC_INTERNAL	0x1
+#define AFE_PORT_PCM_LINEAR_NOPADDING	0x2
+#define AFE_PORT_PCM_BITS_PER_FRAME_128	0x4
+#define AFE_PORT_PCM_BITS_PER_FRAME_256	0x5
+
 /* Port IDs */
 #define AFE_API_VERSION_HDMI_CONFIG	0x1
 #define AFE_PORT_ID_MULTICHAN_HDMI_RX	0x100E
@@ -146,6 +155,8 @@
 #define AFE_PORT_ID_INT5_MI2S_TX	    0x1039
 #define AFE_PORT_ID_INT6_MI2S_RX	    0x103a
 #define AFE_PORT_ID_INT6_MI2S_TX	    0x103b
+#define AFE_PORT_ID_PRIMARY_PCM_RX          0x100A
+#define AFE_PORT_ID_PRIMARY_PCM_TX          0x100B
 
 /* Start of the range of port IDs for TDM devices. */
 #define AFE_PORT_ID_TDM_PORT_RANGE_START	0x9000
@@ -620,6 +631,20 @@ struct afe_param_id_usb_audio_svc_interval {
 	u32	svc_interval;
 } __packed;
 
+struct afe_param_id_pcm_cfg {
+	u32	pcm_cfg_minor_version;
+	u16	aux_mode;
+	u16	sync_src;
+	u16	frame_setting;
+	u16	quantype;
+	u16	ctrl_data_out_enable;
+	u16	reserved;
+	u32	sample_rate;
+	u16	bit_width;
+	u16	num_channels;
+	u16	slot_number_mapping[4];
+} __packed;
+
 union afe_port_config {
 	struct afe_param_id_hdmi_multi_chan_audio_cfg hdmi_multi_ch;
 	struct afe_param_id_slimbus_cfg           slim_cfg;
@@ -627,6 +652,7 @@ union afe_port_config {
 	struct afe_param_id_tdm_cfg	tdm_cfg;
 	struct afe_param_id_cdc_dma_cfg	dma_cfg;
 	struct afe_param_id_usb_cfg usb_cfg;
+	struct afe_param_id_pcm_cfg	pcm_cfg;
 } __packed;
 
 
@@ -974,6 +1000,10 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 				LPI_MI2S_RX_6, 1, 1},
 	[LPI_MI2S_TX_6] = { AFE_PORT_ID_INT6_MI2S_TX,
 				LPI_MI2S_TX_6, 0, 1},
+	[PRIMARY_PCM_RX] = { AFE_PORT_ID_PRIMARY_PCM_RX,
+				PRIMARY_PCM_RX, 1, 1},
+	[PRIMARY_PCM_TX] = { AFE_PORT_ID_PRIMARY_PCM_TX,
+				PRIMARY_PCM_TX, 0, 1},
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -1682,6 +1712,33 @@ int q6afe_i2s_port_prepare(struct q6afe_port *port, struct q6afe_i2s_cfg *cfg)
 EXPORT_SYMBOL_GPL(q6afe_i2s_port_prepare);
 
 /**
+ * q6afe_pcm_port_prepare() - Prepare AUX PCM afe port.
+ * 8 kHz narrowband uses a 256-bit frame, 16 kHz wideband a 128-bit frame,
+ * matching the stock G0345D AUX PCM configuration.
+ */
+void q6afe_pcm_port_prepare(struct q6afe_port *port,
+			    struct q6afe_pcm_cfg *cfg)
+{
+	union afe_port_config *pcfg = &port->port_cfg;
+	struct afe_param_id_pcm_cfg *pcm = &pcfg->pcm_cfg;
+
+	memset(pcm, 0, sizeof(*pcm));
+	pcm->pcm_cfg_minor_version = AFE_API_VERSION_PCM_CONFIG;
+	pcm->aux_mode = AFE_PORT_PCM_AUX_MODE_PCM;
+	pcm->sync_src = AFE_PORT_PCM_SYNC_SRC_INTERNAL;
+	pcm->frame_setting = (cfg->sample_rate == 8000) ?
+			     AFE_PORT_PCM_BITS_PER_FRAME_256 :
+			     AFE_PORT_PCM_BITS_PER_FRAME_128;
+	pcm->quantype = AFE_PORT_PCM_LINEAR_NOPADDING;
+	pcm->ctrl_data_out_enable = 0;
+	pcm->sample_rate = cfg->sample_rate;
+	pcm->bit_width = 16;
+	pcm->num_channels = 1;
+	pcm->slot_number_mapping[0] = 1;
+}
+EXPORT_SYMBOL_GPL(q6afe_pcm_port_prepare);
+
+/**
  * q6afe_cdc_dma_port_prepare() - Prepare dma afe port.
  *
  * @port: Instance of afe port
@@ -1855,6 +1912,10 @@ struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id)
 		break;
 	case AFE_PORT_ID_USB_RX:
 		cfg_type = AFE_PARAM_ID_USB_AUDIO_CONFIG;
+		break;
+	case AFE_PORT_ID_PRIMARY_PCM_RX:
+	case AFE_PORT_ID_PRIMARY_PCM_TX:
+		cfg_type = AFE_PARAM_ID_PCM_CONFIG;
 		break;
 	default:
 		dev_err(dev, "Invalid port id 0x%x\n", port_id);
