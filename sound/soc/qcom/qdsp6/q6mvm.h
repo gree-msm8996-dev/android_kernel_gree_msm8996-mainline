@@ -12,5 +12,6 @@ int q6mvm_set_dual_control(struct q6voice_session *mvm);
 int q6mvm_attach(struct q6voice_session *mvm, struct q6voice_session *cvp,
 		 bool state);
 int q6mvm_start(struct q6voice_session *mvm, bool state);
+int q6mvm_pause(struct q6voice_session *mvm);
 
 #endif /*_Q6_MVM_H */

@@ -143,6 +143,8 @@ static int q6voice_put_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl_elem_
 		q6voice_set_port(v, Q6VOICE_PATH_VOICE, capture, 0);
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+	if (val)
+		q6voice_update_ports(v, Q6VOICE_PATH_VOICE);
 	return 1;
 }
 
@@ -176,6 +178,8 @@ static int q6voice_put_volte_mixer(struct snd_kcontrol *kcontrol, struct snd_ctl
 		q6voice_set_port(v, Q6VOICE_PATH_VOLTE, capture, 0);
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+	if (val)
+		q6voice_update_ports(v, Q6VOICE_PATH_VOLTE);
 	return 1;
 }
 

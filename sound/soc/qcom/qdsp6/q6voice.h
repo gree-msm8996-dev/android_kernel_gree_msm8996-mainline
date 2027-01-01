@@ -24,5 +24,6 @@ int q6voice_get_port(struct q6voice *v, enum q6voice_path_type path,
 		     bool capture);
 void q6voice_set_port(struct q6voice *v, enum q6voice_path_type path,
 		      bool capture, int index);
+int q6voice_update_ports(struct q6voice *v, enum q6voice_path_type path);
 
 #endif /*_Q6_VOICE_H */

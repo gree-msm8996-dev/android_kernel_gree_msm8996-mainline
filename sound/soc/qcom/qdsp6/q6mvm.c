@@ -45,6 +45,7 @@ struct vss_imvm_cmd_attach_vocproc_cmd {
 
 #define VSS_IMVM_CMD_START_VOICE			0x00011190
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
+#define VSS_IMVM_CMD_PAUSE_VOICE			0x0001137D
 
 static inline const char *q6mvm_session_name(enum q6voice_path_type path)
 {
@@ -121,6 +122,17 @@ int q6mvm_start(struct q6voice_session *mvm, bool state)
 	return q6voice_common_send(mvm, &cmd.hdr);
 }
 EXPORT_SYMBOL_GPL(q6mvm_start);
+
+int q6mvm_pause(struct q6voice_session *mvm)
+{
+	struct apr_pkt cmd;
+
+	cmd.hdr.pkt_size = APR_HDR_SIZE;
+	cmd.hdr.opcode = VSS_IMVM_CMD_PAUSE_VOICE;
+
+	return q6voice_common_send(mvm, &cmd.hdr);
+}
+EXPORT_SYMBOL_GPL(q6mvm_pause);
 
 static int q6mvm_probe(struct apr_device *adev)
 {
